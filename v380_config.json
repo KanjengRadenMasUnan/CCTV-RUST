@@ -1,0 +1,13 @@
+{
+  "ip": "192.168.1.101",
+  "onvif_port": "8899",
+  "binary_port": "8800",
+  "username": "98142455",
+  "password": "admin@123",
+  "device_id": "98142455",
+  "webcam_device": "",
+  "profile_token": "PROFILE_000",
+  "video_source_token": "V_SRC_000",
+  "custom_cmd_hex": "",
+  "custom_payload_hex": ""
+}

@@ -1,0 +1,22 @@
+[package]
+name = "v380-ctl"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aes = "0.8"
+anyhow = "1.0"
+arboard = "3.4"
+base64 = "0.22"
+bytes = "1.7"
+chrono = "0.4"
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rqrr = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+tokio = { version = "1.40", features = ["full"] }
