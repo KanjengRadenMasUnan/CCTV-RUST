@@ -6,6 +6,7 @@ mod onvif;
 mod qr_scanner;
 mod utils;
 mod v380_proto;
+mod discovery;
 
 use eframe::egui;
 use std::sync::Arc;

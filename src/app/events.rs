@@ -1,10 +1,12 @@
 use eframe::egui;
 
-use crate::onvif::{DeviceInfo, ImagingInfo};
+use crate::discovery::DiscoveredCamera;
+use crate::onvif::{CameraCapabilities, DeviceInfo, ImagingInfo};
 use crate::qr_scanner::QrConnectData;
 
 pub enum UiEvent {
     Log(String),
+    Discovered(Vec<DiscoveredCamera>),
     QrAutoProvisioned {
         qr: QrConnectData,
         found_ip: Option<String>,
@@ -17,6 +19,8 @@ pub enum UiEvent {
         snapshot_uri: String,
         imaging: ImagingInfo,
         presets: Vec<(String, String)>,
+        capabilities: CameraCapabilities,
+        resolved_endpoint: Option<(String, String, String)>,
     },
     ImagingUpdated(ImagingInfo),
     PresetsUpdated(Vec<(String, String)>),

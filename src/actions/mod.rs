@@ -1,4 +1,10 @@
+pub mod audio;
 pub mod camera;
+mod camera_onvif;
+pub mod discover;
+pub mod mpv;
+pub mod ptz;
 pub mod qr;
+pub mod snapshot;
 pub mod stream;
 pub mod system;

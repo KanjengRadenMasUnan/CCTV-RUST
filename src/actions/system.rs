@@ -32,6 +32,9 @@ impl V380App {
                         code
                     ),
                 };
+                if let Some(warn) = &session.auth_warning {
+                    let _ = tx.send(UiEvent::Log(format!("Peringatan: {}", warn)));
+                }
 
                 if format_card {
                     client.format_sd_card(&session).await
@@ -110,15 +113,15 @@ impl V380App {
         });
     }
 
-
     pub fn trigger_system_onvif(&mut self, ctx: &egui::Context, action: &'static str) {
         let cfg = self.config.clone();
+        let caps = self.capabilities.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
 
         self.rt.spawn(async move {
             let res: Result<String> = async {
-                let onvif = cfg.make_onvif()?;
+                let onvif = cfg.make_onvif()?.with_capabilities(&caps);
                 match action {
                     "reboot" => onvif.reboot().await,
                     "soft-reset" => onvif.factory_reset(false).await,
@@ -143,4 +146,3 @@ impl V380App {
         });
     }
 }
-

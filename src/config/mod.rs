@@ -1,5 +1,10 @@
+mod rtsp;
+mod types;
+
+pub use rtsp::{build_auth_rtsp_url, mask_rtsp_url};
+pub use types::{AppConfig, CameraConfig, CameraDriver, RtspTransport};
+
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
@@ -7,88 +12,6 @@ use crate::onvif::OnvifClient;
 
 pub const LEGACY_CONFIG_PATH: &str = "v380_config.json";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum CameraDriver {
-    RtspOnly,
-    #[default]
-    Onvif,
-    V380Legacy,
-}
-
-impl CameraDriver {
-    pub fn label(&self) -> &'static str {
-        match self {
-            CameraDriver::RtspOnly => "RTSP Direct",
-            CameraDriver::Onvif => "ONVIF Generic",
-            CameraDriver::V380Legacy => "V380 Legacy",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum RtspTransport {
-    #[default]
-    Tcp,
-    Udp,
-    Auto,
-}
-
-impl RtspTransport {
-    pub fn label(&self) -> &'static str {
-        match self {
-            RtspTransport::Tcp => "TCP",
-            RtspTransport::Udp => "UDP",
-            RtspTransport::Auto => "Auto",
-        }
-    }
-
-    pub fn ffmpeg_arg(&self) -> Option<&'static str> {
-        match self {
-            RtspTransport::Tcp => Some("tcp"),
-            RtspTransport::Udp => Some("udp"),
-            RtspTransport::Auto => None,
-        }
-    }
-
-    pub fn mpv_arg(&self) -> Option<&'static str> {
-        match self {
-            RtspTransport::Tcp => Some("--rtsp-transport=tcp"),
-            RtspTransport::Udp => Some("--rtsp-transport=udp"),
-            RtspTransport::Auto => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
-pub struct CameraConfig {
-    pub id: String,
-    pub label: String,
-    pub driver: CameraDriver,
-    pub ip: String,
-    pub onvif_port: String,
-    pub binary_port: String,
-    pub username: String,
-    pub password: String,
-    pub device_id: String,
-    pub webcam_device: String,
-    pub profile_token: String,
-    pub video_source_token: String,
-    pub rtsp_main_url: String,
-    pub rtsp_sub_url: String,
-    pub rtsp_transport: RtspTransport,
-    pub custom_cmd_hex: String,
-    pub custom_payload_hex: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
-pub struct AppConfig {
-    pub cameras: Vec<CameraConfig>,
-    pub active_camera_id: Option<String>,
-    pub ffmpeg_path: Option<String>,
-    pub mpv_path: Option<String>,
-}
 
 pub fn config_file_path() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -121,14 +44,6 @@ pub fn config_file_path() -> PathBuf {
     PathBuf::from(LEGACY_CONFIG_PATH)
 }
 
-pub fn mask_rtsp_url(url: &str) -> String {
-    if let Some(rest) = url.strip_prefix("rtsp://") {
-        if let Some(at_idx) = rest.rfind('@') {
-            return format!("rtsp://***:***@{}", &rest[at_idx + 1..]);
-        }
-    }
-    url.to_string()
-}
 
 fn ensure_camera_defaults(cam: &mut CameraConfig) {
     if cam.id.trim().is_empty() {
@@ -208,25 +123,9 @@ impl AppConfig {
         }
         self.cameras.first().cloned().unwrap_or_default()
     }
-
-    pub fn set_primary_camera(&mut self, cam: CameraConfig) {
-        let id = cam.id.clone();
-        if let Some(existing) = self.cameras.iter_mut().find(|c| c.id == id) {
-            *existing = cam;
-        } else {
-            self.cameras.push(cam);
-        }
-        self.active_camera_id = Some(id);
-    }
 }
 
 impl CameraConfig {
-    pub fn save(&self) -> Result<()> {
-        let mut app_cfg = AppConfig::load();
-        app_cfg.set_primary_camera(self.clone());
-        app_cfg.save()
-    }
-
     pub fn parsed_onvif_port(&self) -> Result<u16> {
         let p = self.onvif_port.trim();
         if p.is_empty() {
@@ -262,9 +161,15 @@ impl CameraConfig {
             bail!("Username wajib diisi");
         }
         let port = self.parsed_onvif_port()?;
-        Ok(OnvifClient::new(
+        let path = if self.onvif_path.trim().is_empty() {
+            "/onvif/device_service"
+        } else {
+            self.onvif_path.trim()
+        };
+        Ok(OnvifClient::new_with_path(
             self.ip.trim(),
             port,
+            path,
             self.username.trim(),
             &self.password,
         ))

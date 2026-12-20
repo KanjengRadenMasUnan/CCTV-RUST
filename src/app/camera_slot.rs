@@ -4,12 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::CameraConfig;
-use crate::onvif::{DeviceInfo, ImagingInfo};
+use crate::onvif::{CameraCapabilities, DeviceInfo, ImagingInfo};
 
 pub struct CameraSlot {
     pub id: String,
     pub config: CameraConfig,
     pub connected: bool,
+    pub capabilities: CameraCapabilities,
     pub device_info: DeviceInfo,
     pub profiles: Vec<String>,
     pub stream_uri: String,
@@ -30,6 +31,7 @@ impl CameraSlot {
             id,
             config,
             connected: false,
+            capabilities: CameraCapabilities::default(),
             device_info: DeviceInfo::default(),
             profiles: Vec::new(),
             stream_uri: String::new(),

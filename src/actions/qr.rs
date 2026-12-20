@@ -111,10 +111,11 @@ impl V380App {
         let ctx = ctx.clone();
         let known_ip = self.config.ip.clone();
         let cam_dev = self.config.webcam_device.clone();
+        let ffmpeg_path = self.ffmpeg_path.clone();
         self.push_log("Mengambil frame dari webcam untuk memindai QR...");
 
         std::thread::spawn(move || {
-            let res = decode_qr_from_webcam(&cam_dev);
+            let res = decode_qr_from_webcam(&cam_dev, ffmpeg_path.as_deref());
             Self::process_qr_result(&rt, &tx, &ctx, known_ip, res);
         });
     }
