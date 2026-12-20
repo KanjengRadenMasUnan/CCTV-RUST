@@ -1,6 +1,7 @@
 mod actions;
 mod app;
 mod config;
+mod media;
 mod onvif;
 mod qr_scanner;
 mod utils;

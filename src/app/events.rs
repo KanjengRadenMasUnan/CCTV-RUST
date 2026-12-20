@@ -22,5 +22,12 @@ pub enum UiEvent {
     PresetsUpdated(Vec<(String, String)>),
     SnapshotFrame(egui::ColorImage),
     SnapshotFailed(String),
-    LiveStreamStopped(String),
+    LiveStreamStopped {
+        session_id: u64,
+        message: String,
+    },
+    AudioStopped {
+        session_id: u64,
+        message: String,
+    },
 }

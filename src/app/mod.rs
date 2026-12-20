@@ -1,16 +1,19 @@
+pub mod camera_slot;
 pub mod events;
 
+pub use camera_slot::CameraSlot;
 pub use events::UiEvent;
 
 use chrono::Local;
 use eframe::egui;
+use std::process::Child;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
-use crate::config::{CameraConfig, CONFIG_PATH};
+use crate::config::{config_file_path, AppConfig, CameraConfig, CameraDriver, RtspTransport};
 use crate::onvif::{DeviceInfo, ImagingInfo};
 
 pub struct V380App {
@@ -19,6 +22,8 @@ pub struct V380App {
     pub rx: Receiver<UiEvent>,
 
     pub config: CameraConfig,
+    pub cameras: Vec<CameraSlot>,
+    pub selected_cam: usize,
     pub show_password: bool,
     pub connected: bool,
 
@@ -36,6 +41,16 @@ pub struct V380App {
     pub snapshot_tex: Option<egui::TextureHandle>,
     pub live_streaming: bool,
     pub live_stop_flag: Option<Arc<AtomicBool>>,
+    pub live_child: Option<Arc<Mutex<Option<Child>>>>,
+    pub live_frame_slot: Arc<Mutex<Option<egui::ColorImage>>>,
+    pub live_session_id: u64,
+    pub audio_enabled: bool,
+    pub audio_stop_flag: Option<Arc<AtomicBool>>,
+    pub audio_child: Option<Arc<Mutex<Option<Child>>>>,
+    pub audio_session_id: u64,
+    pub video_fullscreen: bool,
+    pub show_sidebar: bool,
+    pub sidebar_auto_collapsed: bool,
     pub auto_snapshot: bool,
     pub snapshot_interval_ms: u64,
     pub last_snapshot_req: Instant,
@@ -51,13 +66,27 @@ impl V380App {
     pub fn new(_cc: &eframe::CreationContext<'_>, rt: Arc<Runtime>) -> Self {
         let (tx, rx) = channel();
 
-        let config = CameraConfig::load();
+        let app_cfg = AppConfig::load();
+        let config = app_cfg.primary_camera();
+        let cameras: Vec<CameraSlot> = app_cfg
+            .cameras
+            .iter()
+            .cloned()
+            .map(CameraSlot::from_config)
+            .collect();
+        let selected_cam = app_cfg
+            .active_camera_id
+            .as_ref()
+            .and_then(|id| cameras.iter().position(|c| c.id == *id))
+            .unwrap_or(0);
 
         let mut app = Self {
             rt,
             tx,
             rx,
             config,
+            cameras,
+            selected_cam,
             show_password: false,
             connected: false,
             device_info: DeviceInfo::default(),
@@ -72,6 +101,16 @@ impl V380App {
             snapshot_tex: None,
             live_streaming: false,
             live_stop_flag: None,
+            live_child: None,
+            live_frame_slot: Arc::new(Mutex::new(None)),
+            live_session_id: 0,
+            audio_enabled: false,
+            audio_stop_flag: None,
+            audio_child: None,
+            audio_session_id: 0,
+            video_fullscreen: false,
+            show_sidebar: true,
+            sidebar_auto_collapsed: false,
             auto_snapshot: false,
             snapshot_interval_ms: 1000,
             last_snapshot_req: Instant::now() - Duration::from_secs(10),
@@ -95,10 +134,89 @@ impl V380App {
         }
     }
 
+    pub fn persist_all_cameras(&mut self) -> anyhow::Result<()> {
+        if let Some(slot) = self.cameras.get_mut(self.selected_cam) {
+            slot.config = self.config.clone();
+        }
+        let cfg = AppConfig {
+            active_camera_id: self
+                .cameras
+                .get(self.selected_cam)
+                .map(|c| c.id.clone()),
+            cameras: self.cameras.iter().map(|c| c.config.clone()).collect(),
+            ffmpeg_path: None,
+            mpv_path: None,
+        };
+        cfg.save()
+    }
+
+    pub fn select_camera_slot(&mut self, idx: usize) {
+        if idx >= self.cameras.len() || idx == self.selected_cam {
+            return;
+        }
+        if let Some(prev) = self.cameras.get_mut(self.selected_cam) {
+            prev.config = self.config.clone();
+            prev.connected = self.connected;
+            prev.stream_uri = self.stream_uri.clone();
+            prev.snapshot_uri = self.snapshot_uri.clone();
+        }
+        self.stop_live_preview();
+        self.selected_cam = idx;
+        if let Some(next) = self.cameras.get(idx) {
+            self.config = next.config.clone();
+            self.connected = next.connected;
+            self.device_info = next.device_info.clone();
+            self.profiles = next.profiles.clone();
+            self.stream_uri = next.stream_uri.clone();
+            self.snapshot_uri = next.snapshot_uri.clone();
+            self.imaging = next.imaging.clone();
+            self.presets = next.presets.clone();
+        }
+        self.snapshot_tex = None;
+        let _ = self.persist_all_cameras();
+    }
+
+    pub fn add_camera_slot(&mut self) {
+        let next_num = self.cameras.len() + 1;
+        let mut cfg = CameraConfig::default();
+        cfg.id = format!("cam-{}", next_num);
+        cfg.label = format!("Kamera {}", next_num);
+        cfg.driver = CameraDriver::RtspOnly;
+        self.cameras.push(CameraSlot::from_config(cfg));
+        let new_idx = self.cameras.len() - 1;
+        self.select_camera_slot(new_idx);
+        self.push_log(format!("Kamera baru ditambahkan ({}).", new_idx + 1));
+    }
+
+    pub fn remove_selected_camera_slot(&mut self) {
+        if self.cameras.len() <= 1 {
+            return;
+        }
+        self.stop_live_preview();
+        self.cameras.remove(self.selected_cam);
+        let new_idx = self.selected_cam.min(self.cameras.len() - 1);
+        self.selected_cam = new_idx;
+        if let Some(next) = self.cameras.get(new_idx) {
+            self.config = next.config.clone();
+            self.connected = next.connected;
+            self.device_info = next.device_info.clone();
+            self.profiles = next.profiles.clone();
+            self.stream_uri = next.stream_uri.clone();
+            self.snapshot_uri = next.snapshot_uri.clone();
+            self.imaging = next.imaging.clone();
+            self.presets = next.presets.clone();
+        }
+        self.snapshot_tex = None;
+        let _ = self.persist_all_cameras();
+    }
+
 }
 
 impl eframe::App for V380App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.video_fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.set_video_fullscreen(false);
+        }
 
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
             self.trigger_qr_clipboard(ctx);
@@ -196,11 +314,50 @@ impl eframe::App for V380App {
                     self.auto_snapshot = false;
                     self.push_log(format!("Snapshot berhenti: {}", err));
                 }
-                UiEvent::LiveStreamStopped(err) => {
-                    self.live_streaming = false;
-                    self.live_stop_flag = None;
-                    self.push_log(err);
+                UiEvent::LiveStreamStopped {
+                    session_id,
+                    message,
+                } => {
+                    if session_id == self.live_session_id {
+                        self.live_streaming = false;
+                        self.live_stop_flag = None;
+                        self.live_child = None;
+                        self.stop_live_audio();
+                        self.push_log(message);
+                    }
                 }
+                UiEvent::AudioStopped {
+                    session_id,
+                    message,
+                } => {
+                    if session_id == self.audio_session_id {
+                        self.audio_stop_flag = None;
+                        self.audio_child = None;
+                        self.audio_enabled = false;
+                        self.push_log(message);
+                    }
+                }
+            }
+        }
+
+        let next_live_frame = self
+            .live_frame_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(img) = next_live_frame {
+            if self.live_streaming && !self.sidebar_auto_collapsed {
+                self.show_sidebar = false;
+                self.sidebar_auto_collapsed = true;
+            }
+            if let Some(tex) = &mut self.snapshot_tex {
+                tex.set(img, egui::TextureOptions::LINEAR);
+            } else {
+                self.snapshot_tex = Some(ctx.load_texture(
+                    "snapshot_preview",
+                    img,
+                    egui::TextureOptions::LINEAR,
+                ));
             }
         }
 
@@ -215,6 +372,59 @@ impl eframe::App for V380App {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
 
+        if self.video_fullscreen {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(egui::Color32::BLACK))
+                .show(ctx, |ui| {
+                    let screen_size = ui.available_size();
+                    if let Some(tex) = &self.snapshot_tex {
+                        let resp = ui.add(
+                            egui::Image::new((tex.id(), screen_size))
+                                .sense(egui::Sense::click()),
+                        );
+                        if resp.double_clicked() {
+                            self.set_video_fullscreen(false);
+                        }
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.colored_label(
+                                egui::Color32::WHITE,
+                                "Menunggu stream video...",
+                            );
+                        });
+                    }
+
+                    egui::Area::new(egui::Id::new("fullscreen_video_overlay"))
+                        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
+                        .show(ctx, |ui| {
+                            egui::Frame::popup(ui.style())
+                                .fill(egui::Color32::from_rgba_unmultiplied(15, 15, 15, 200))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if self.live_streaming {
+                                            if ui.button("Hentikan Video").clicked() {
+                                                self.stop_live_preview();
+                                            }
+                                        } else if ui.button("Mulai Video").clicked() {
+                                            self.start_live_preview(ctx);
+                                        }
+                                        let audio_label = if self.audio_enabled {
+                                            "Suara: ON"
+                                        } else {
+                                            "Suara: OFF"
+                                        };
+                                        if ui.button(audio_label).clicked() {
+                                            self.toggle_audio(ctx);
+                                        }
+                                        if ui.button("Keluar Fullscreen (ESC)").clicked() {
+                                            self.set_video_fullscreen(false);
+                                        }
+                                    });
+                                });
+                        });
+                });
+            return;
+        }
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(4.0);
@@ -228,12 +438,24 @@ impl eframe::App for V380App {
                     ("BELUM TERHUBUNG", egui::Color32::from_rgb(160, 160, 160))
                 };
                 ui.colored_label(status_color, format!("● {}", status_text));
+                ui.separator();
+                let sidebar_label = if self.show_sidebar {
+                    "Tutup Input"
+                } else {
+                    "Buka Input"
+                };
+                if ui.button(sidebar_label).clicked() {
+                    self.show_sidebar = !self.show_sidebar;
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Simpan Konfigurasi").clicked() {
                         match self.config.save() {
                             Ok(()) => {
-                                self.push_log(format!("Konfigurasi disimpan ke {}", CONFIG_PATH))
+                                self.push_log(format!(
+                                    "Konfigurasi disimpan ke {}",
+                                    config_file_path().display()
+                                ))
                             }
                             Err(e) => self.push_log(format!("Gagal menyimpan konfigurasi: {}", e)),
                         }
@@ -274,68 +496,158 @@ impl eframe::App for V380App {
             });
 
 
-        egui::SidePanel::left("left_sidebar")
-            .resizable(true)
-            .default_width(360.0)
-            .min_width(320.0)
-            .show(ctx, |ui| {
+        if self.show_sidebar {
+            egui::SidePanel::left("left_sidebar")
+                .resizable(true)
+                .default_width(360.0)
+                .min_width(320.0)
+                .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.add_space(4.0);
-                    ui.heading("Koneksi Cepat via QR Code");
-                    ui.label("Scan QR stiker CCTV atau QR Share dari aplikasi V380:");
-                    ui.add_space(4.0);
-
+                    ui.heading("Daftar Kamera");
+                    let mut switch_to: Option<usize> = None;
+                    let cam_count = self.cameras.len();
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Pilih Gambar QR").clicked() {
-                            self.trigger_qr_file(ctx);
-                        }
-                        if ui.button("Paste QR (Ctrl+V)").clicked() {
-                            self.trigger_qr_clipboard(ctx);
-                        }
-                        if ui.button("Scan Webcam").clicked() {
-                            self.trigger_qr_webcam(ctx);
+                        for (i, slot) in self.cameras.iter().enumerate() {
+                            let label = if i == self.selected_cam {
+                                format!("● {}", slot.display_name())
+                            } else {
+                                slot.display_name()
+                            };
+                            if ui
+                                .selectable_label(i == self.selected_cam, label)
+                                .clicked()
+                            {
+                                switch_to = Some(i);
+                            }
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Device Webcam:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.config.webcam_device)
-                                .hint_text("/dev/video0")
-                                .desired_width(140.0),
-                        );
+                        if ui.small_button("+ Tambah Kamera").clicked() {
+                            self.add_camera_slot();
+                        }
+                        if cam_count > 1 && ui.small_button("Hapus Aktif").clicked() {
+                            self.remove_selected_camera_slot();
+                        }
                     });
-
+                    if let Some(idx) = switch_to {
+                        self.select_camera_slot(idx);
+                    }
                     ui.separator();
-                    ui.heading("1. Input Koneksi & Kredensial");
+
+                    ui.heading("1. Driver & Input Koneksi");
                     ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("Driver:");
+                        for drv in [
+                            CameraDriver::RtspOnly,
+                            CameraDriver::Onvif,
+                            CameraDriver::V380Legacy,
+                        ] {
+                            ui.selectable_value(&mut self.config.driver, drv, drv.label());
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    if self.config.driver == CameraDriver::V380Legacy {
+                        ui.heading("Koneksi Cepat via QR Code (V380)");
+                        ui.label("Scan QR stiker CCTV atau QR Share dari aplikasi V380:");
+                        ui.add_space(4.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Pilih Gambar QR").clicked() {
+                                self.trigger_qr_file(ctx);
+                            }
+                            if ui.button("Paste QR (Ctrl+V)").clicked() {
+                                self.trigger_qr_clipboard(ctx);
+                            }
+                            if ui.button("Scan Webcam").clicked() {
+                                self.trigger_qr_webcam(ctx);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Device Webcam:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.config.webcam_device)
+                                    .hint_text("/dev/video0")
+                                    .desired_width(140.0),
+                            );
+                        });
+                        ui.separator();
+                    }
 
                     egui::Grid::new("conn_grid")
                         .num_columns(2)
                         .spacing([8.0, 6.0])
                         .show(ui, |ui| {
-                            ui.label("IP Kamera:");
+                            ui.label("Label Kamera:");
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.config.ip)
-                                    .hint_text("Auto dari QR / 192.168.1.101")
+                                egui::TextEdit::singleline(&mut self.config.label)
+                                    .hint_text("Contoh: Kamera Depan")
                                     .desired_width(195.0),
                             );
                             ui.end_row();
 
-                            ui.label("Port ONVIF:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.onvif_port)
-                                    .hint_text("8899")
-                                    .desired_width(195.0),
-                            );
-                            ui.end_row();
+                            if self.config.driver == CameraDriver::RtspOnly {
+                                ui.label("URL RTSP Main:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.rtsp_main_url)
+                                        .hint_text("rtsp://ip:554/stream1")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
 
-                            ui.label("Port Biner V380:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.binary_port)
-                                    .hint_text("8800")
-                                    .desired_width(195.0),
-                            );
-                            ui.end_row();
+                                ui.label("URL RTSP Sub:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.rtsp_sub_url)
+                                        .hint_text("Opsional")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("Transport RTSP:");
+                                ui.horizontal(|ui| {
+                                    for tr in [
+                                        RtspTransport::Tcp,
+                                        RtspTransport::Udp,
+                                        RtspTransport::Auto,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.config.rtsp_transport,
+                                            tr,
+                                            tr.label(),
+                                        );
+                                    }
+                                });
+                                ui.end_row();
+                            } else {
+                                ui.label("IP Kamera:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.ip)
+                                        .hint_text("Auto / 192.168.1.101")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("Port ONVIF:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.onvif_port)
+                                        .hint_text("8899")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
+                            }
+
+                            if self.config.driver == CameraDriver::V380Legacy {
+                                ui.label("Port Biner V380:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.binary_port)
+                                        .hint_text("8800")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
+                            }
 
                             ui.label("Username:");
                             ui.add(
@@ -362,29 +674,33 @@ impl eframe::App for V380App {
                             });
                             ui.end_row();
 
-                            ui.label("Device ID (8-9 digit):");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.device_id)
-                                    .hint_text("Terisi otomatis dari QR")
-                                    .desired_width(195.0),
-                            );
-                            ui.end_row();
+                            if self.config.driver == CameraDriver::V380Legacy {
+                                ui.label("Device ID (8-9 digit):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.device_id)
+                                        .hint_text("Terisi otomatis dari QR")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
+                            }
 
-                            ui.label("Profile Token:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.profile_token)
-                                    .hint_text("Auto (mis. PROFILE_000)")
-                                    .desired_width(195.0),
-                            );
-                            ui.end_row();
+                            if self.config.driver != CameraDriver::RtspOnly {
+                                ui.label("Profile Token:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.profile_token)
+                                        .hint_text("Auto (mis. PROFILE_000)")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
 
-                            ui.label("Video Source Token:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.video_source_token)
-                                    .hint_text("Auto (mis. V_SRC_000)")
-                                    .desired_width(195.0),
-                            );
-                            ui.end_row();
+                                ui.label("Video Source Token:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.video_source_token)
+                                        .hint_text("Auto (mis. V_SRC_000)")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
+                            }
                         });
 
                     if !self.profiles.is_empty() {
@@ -427,77 +743,84 @@ impl eframe::App for V380App {
                             ui.end_row();
                         });
 
-                    ui.separator();
-                    ui.heading("3. Penyimpanan MicroSD (Port Biner)");
-                    ui.horizontal(|ui| {
-                        if ui.button("Cek Status MicroSD").clicked() {
-                            self.trigger_storage_action(ctx, false);
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.confirm_format_sd,
-                        "Konfirmasi hapus seluruh rekaman di MicroSD",
-                    );
-                    ui.add_enabled_ui(self.confirm_format_sd, |ui| {
-                        let btn = egui::Button::new(
-                            egui::RichText::new("Format / Reset MicroSD")
-                                .color(egui::Color32::WHITE),
-                        )
-                        .fill(egui::Color32::from_rgb(180, 40, 40));
-                        if ui.add(btn).clicked() {
-                            self.confirm_format_sd = false;
-                            self.trigger_storage_action(ctx, true);
-                        }
-                    });
-
-                    ui.separator();
-                    ui.heading("4. Sistem & Paket Hex Kustom");
-                    ui.horizontal(|ui| {
-                        if ui.button("Reboot Kamera").clicked() {
-                            self.trigger_system_onvif(ctx, "reboot");
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.confirm_factory_reset,
-                        "Konfirmasi Factory Reset perangkat",
-                    );
-                    ui.add_enabled_ui(self.confirm_factory_reset, |ui| {
+                    if self.config.driver == CameraDriver::V380Legacy {
+                        ui.separator();
+                        ui.heading("3. Penyimpanan MicroSD (Port Biner)");
                         ui.horizontal(|ui| {
-                            if ui.button("Soft Reset (Jaga Wi-Fi)").clicked() {
-                                self.confirm_factory_reset = false;
-                                self.trigger_system_onvif(ctx, "soft-reset");
-                            }
-                            if ui.button("Hard Reset (Pabrik)").clicked() {
-                                self.confirm_factory_reset = false;
-                                self.trigger_system_onvif(ctx, "hard-reset");
+                            if ui.button("Cek Status MicroSD").clicked() {
+                                self.trigger_storage_action(ctx, false);
                             }
                         });
-                    });
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.confirm_format_sd,
+                            "Konfirmasi hapus seluruh rekaman di MicroSD",
+                        );
+                        ui.add_enabled_ui(self.confirm_format_sd, |ui| {
+                            let btn = egui::Button::new(
+                                egui::RichText::new("Format / Reset MicroSD")
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_rgb(180, 40, 40));
+                            if ui.add(btn).clicked() {
+                                self.confirm_format_sd = false;
+                                self.trigger_storage_action(ctx, true);
+                            }
+                        });
+                    }
 
-                    ui.add_space(6.0);
-                    ui.label("Kirim Paket Biner Mentah (Port 8800):");
-                    ui.horizontal(|ui| {
-                        ui.label("CMD Hex:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.config.custom_cmd_hex)
-                                .hint_text("012D")
-                                .desired_width(65.0),
+                    if self.config.driver != CameraDriver::RtspOnly {
+                        ui.separator();
+                        ui.heading("4. Sistem");
+                        ui.horizontal(|ui| {
+                            if ui.button("Reboot Kamera").clicked() {
+                                self.trigger_system_onvif(ctx, "reboot");
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.confirm_factory_reset,
+                            "Konfirmasi Factory Reset perangkat",
                         );
-                        ui.label("Payload:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.config.custom_payload_hex)
-                                .hint_text("00000000...")
-                                .desired_width(120.0),
-                        );
-                    });
-                    if ui.button("Kirim Perintah Biner").clicked() {
-                        self.trigger_custom_binary(ctx);
+                        ui.add_enabled_ui(self.confirm_factory_reset, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("Soft Reset (Jaga Wi-Fi)").clicked() {
+                                    self.confirm_factory_reset = false;
+                                    self.trigger_system_onvif(ctx, "soft-reset");
+                                }
+                                if ui.button("Hard Reset (Pabrik)").clicked() {
+                                    self.confirm_factory_reset = false;
+                                    self.trigger_system_onvif(ctx, "hard-reset");
+                                }
+                            });
+                        });
+                    }
+
+                    if self.config.driver == CameraDriver::V380Legacy {
+                        ui.add_space(6.0);
+                        ui.label("Kirim Paket Biner Mentah (Port 8800):");
+                        ui.horizontal(|ui| {
+                            ui.label("CMD Hex:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.config.custom_cmd_hex)
+                                    .hint_text("012D")
+                                    .desired_width(65.0),
+                            );
+                            ui.label("Payload:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.config.custom_payload_hex)
+                                    .hint_text("00000000...")
+                                    .desired_width(120.0),
+                            );
+                        });
+                        if ui.button("Kirim Perintah Biner").clicked() {
+                            self.trigger_custom_binary(ctx);
+                        }
                     }
                     ui.add_space(8.0);
                 });
             });
+        }
 
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -537,28 +860,51 @@ impl eframe::App for V380App {
                         self.stop_live_preview();
                         self.trigger_snapshot(ctx);
                     }
+                    ui.separator();
+                    let (audio_text, audio_color) = if self.audio_enabled {
+                        ("Suara: ON", egui::Color32::from_rgb(35, 134, 54))
+                    } else {
+                        ("Suara: OFF", egui::Color32::from_rgb(95, 95, 95))
+                    };
+                    let audio_btn = egui::Button::new(
+                        egui::RichText::new(audio_text).color(egui::Color32::WHITE),
+                    )
+                    .fill(audio_color);
+                    if ui.add(audio_btn).clicked() {
+                        self.toggle_audio(ctx);
+                    }
+                    let fs_btn = egui::Button::new(
+                        egui::RichText::new("Fullscreen Video").color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgb(31, 111, 235));
+                    if ui.add(fs_btn).clicked() {
+                        self.set_video_fullscreen(true);
+                    }
                 });
 
                 ui.add_space(6.0);
-                egui::Frame::dark_canvas(ui.style()).show(ui, |ui| {
-                    let preview_height = 290.0;
-                    let avail_width = ui.available_width();
-                    ui.set_min_size(egui::vec2(avail_width, preview_height));
+                egui::Frame::dark_canvas(ui.style())
+                    .inner_margin(egui::Margin::same(0.0))
+                    .show(ui, |ui| {
+                        let avail_width = ui.available_width();
+                        let preview_height = (avail_width * 9.0 / 16.0).clamp(320.0, 560.0);
+                        let box_size = egui::vec2(avail_width, preview_height);
+                        ui.set_min_size(box_size);
 
-                    if let Some(tex) = &self.snapshot_tex {
-                        let tex_size = tex.size_vec2();
-                        let scale = (avail_width / tex_size.x)
-                            .min(preview_height / tex_size.y)
-                            .min(1.0);
-                        ui.centered_and_justified(|ui| {
-                            ui.image((tex.id(), tex_size * scale));
-                        });
-                    } else {
-                        ui.centered_and_justified(|ui| {
-                            ui.label("Belum ada frame preview. Scan QR atau hubungkan kamera.");
-                        });
-                    }
-                });
+                        if let Some(tex) = &self.snapshot_tex {
+                            let resp = ui.add(
+                                egui::Image::new((tex.id(), box_size))
+                                    .sense(egui::Sense::click()),
+                            );
+                            if resp.double_clicked() {
+                                self.set_video_fullscreen(true);
+                            }
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label("Belum ada frame preview. Scan QR atau hubungkan kamera.");
+                            });
+                        }
+                    });
 
                 ui.add_space(10.0);
                 ui.separator();

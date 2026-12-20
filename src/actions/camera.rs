@@ -1,18 +1,67 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use eframe::egui;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
 use crate::app::{UiEvent, V380App};
-use crate::onvif::ImagingInfo;
+use crate::config::{mask_rtsp_url, CameraDriver};
+use crate::onvif::{DeviceInfo, ImagingInfo, OnvifClient};
 use crate::v380_proto::discover_lan;
+
+async fn resolve_profile_token(onvif: &OnvifClient, configured: &str) -> Result<String> {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        return Ok(trimmed.to_string());
+    }
+    onvif
+        .get_profiles()
+        .await?
+        .into_iter()
+        .next()
+        .context("ProfileToken kosong")
+}
 
 impl V380App {
     pub fn trigger_connect(&mut self, ctx: &egui::Context) {
         let cfg = self.config.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+
+        if cfg.driver == CameraDriver::RtspOnly {
+            let main_url = cfg.rtsp_main_url.trim().to_string();
+            if main_url.is_empty() {
+                self.push_log("URL RTSP Mainstream wajib diisi untuk driver RTSP Direct.");
+                return;
+            }
+            self.push_log(format!(
+                "Menghubungkan RTSP Direct ke {}...",
+                mask_rtsp_url(&main_url)
+            ));
+            let info = DeviceInfo {
+                manufacturer: "RTSP".to_string(),
+                model: if cfg.label.trim().is_empty() {
+                    "Generic".to_string()
+                } else {
+                    cfg.label.trim().to_string()
+                },
+                firmware: "-".to_string(),
+                serial_number: "-".to_string(),
+                hardware_id: "-".to_string(),
+            };
+            let _ = tx.send(UiEvent::Connected {
+                info,
+                profiles: Vec::new(),
+                video_source: String::new(),
+                stream_uri: main_url,
+                snapshot_uri: String::new(),
+                imaging: ImagingInfo::default(),
+                presets: Vec::new(),
+            });
+            ctx.request_repaint();
+            return;
+        }
 
         self.push_log(format!("Menghubungkan ke {}...", cfg.ip.trim()));
 
@@ -137,47 +186,87 @@ impl V380App {
                         stream_uri
                     };
 
-                    let ff_res = tokio::time::timeout(
-                        Duration::from_secs(6),
-                        tokio::task::spawn_blocking(move || {
-                            Command::new("ffmpeg")
-                                .args([
-                                    "-y",
-                                    "-loglevel",
-                                    "error",
-                                    "-rtsp_transport",
-                                    "tcp",
-                                    "-i",
-                                    &auth_rtsp,
-                                    "-frames:v",
-                                    "1",
-                                    "-f",
-                                    "image2pipe",
-                                    "-vcodec",
-                                    "mjpeg",
-                                    "-",
-                                ])
-                                .output()
-                        }),
-                    )
+                    let ff_res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                        let mut child = Command::new("ffmpeg")
+                            .args([
+                                "-y",
+                                "-loglevel",
+                                "error",
+                                "-rtsp_transport",
+                                "tcp",
+                                "-i",
+                                &auth_rtsp,
+                                "-frames:v",
+                                "1",
+                                "-f",
+                                "image2pipe",
+                                "-vcodec",
+                                "mjpeg",
+                                "-",
+                            ])
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped())
+                            .spawn()
+                            .context("Gagal menjalankan ffmpeg")?;
+
+                        let mut stdout = child
+                            .stdout
+                            .take()
+                            .context("Gagal membuka stdout ffmpeg")?;
+                        let mut stderr = child
+                            .stderr
+                            .take()
+                            .context("Gagal membuka stderr ffmpeg")?;
+
+                        let out_handle = std::thread::spawn(move || {
+                            let mut data = Vec::new();
+                            let _ = stdout.read_to_end(&mut data);
+                            data
+                        });
+                        let err_handle = std::thread::spawn(move || {
+                            let mut data = Vec::new();
+                            let _ = stderr.read_to_end(&mut data);
+                            data
+                        });
+
+                        let deadline = Instant::now() + Duration::from_secs(6);
+                        let status = loop {
+                            if let Some(st) =
+                                child.try_wait().context("Gagal memeriksa status ffmpeg")?
+                            {
+                                break st;
+                            }
+                            if Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                let _ = out_handle.join();
+                                let _ = err_handle.join();
+                                bail!("RTSP snapshot timeout");
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        };
+
+                        let out_bytes = out_handle.join().unwrap_or_default();
+                        let err_bytes = err_handle.join().unwrap_or_default();
+
+                        if status.success() && !out_bytes.is_empty() {
+                            Ok(out_bytes)
+                        } else {
+                            let err_txt = String::from_utf8_lossy(&err_bytes);
+                            bail!("RTSP fallback: {}", err_txt.trim())
+                        }
+                    })
                     .await;
 
                     match ff_res {
-                        Ok(Ok(Ok(out))) if out.status.success() && !out.stdout.is_empty() => {
-                            fetched_bytes = Some(out.stdout);
-                        }
-                        Ok(Ok(Ok(out))) => {
-                            let err_txt = String::from_utf8_lossy(&out.stderr);
-                            last_err = format!("{} | RTSP fallback: {}", last_err, err_txt.trim());
-                        }
-                        Ok(Ok(Err(e))) => {
-                            last_err = format!("{} | ffmpeg error: {}", last_err, e);
+                        Ok(Ok(bytes)) => {
+                            fetched_bytes = Some(bytes);
                         }
                         Ok(Err(e)) => {
-                            last_err = format!("{} | task error: {}", last_err, e);
+                            last_err = format!("{} | {}", last_err, e);
                         }
-                        Err(_) => {
-                            last_err = format!("{} | RTSP snapshot timeout", last_err);
+                        Err(e) => {
+                            last_err = format!("{} | task error: {}", last_err, e);
                         }
                     }
                 }
@@ -213,16 +302,7 @@ impl V380App {
         self.rt.spawn(async move {
             let res: Result<()> = async {
                 let onvif = cfg.make_onvif()?;
-                let profile = if !cfg.profile_token.trim().is_empty() {
-                    cfg.profile_token.trim().to_string()
-                } else {
-                    onvif
-                        .get_profiles()
-                        .await?
-                        .into_iter()
-                        .next()
-                        .context("ProfileToken kosong")?
-                };
+                let profile = resolve_profile_token(&onvif, &cfg.profile_token).await?;
                 onvif.ptz_continuous_move(&profile, x, y).await?;
                 sleep(Duration::from_millis(step_ms)).await;
                 onvif.ptz_stop(&profile).await?;
@@ -250,16 +330,7 @@ impl V380App {
         self.rt.spawn(async move {
             let res: Result<()> = async {
                 let onvif = cfg.make_onvif()?;
-                let profile = if !cfg.profile_token.trim().is_empty() {
-                    cfg.profile_token.trim().to_string()
-                } else {
-                    onvif
-                        .get_profiles()
-                        .await?
-                        .into_iter()
-                        .next()
-                        .context("ProfileToken kosong")?
-                };
+                let profile = resolve_profile_token(&onvif, &cfg.profile_token).await?;
                 match action {
                     "stop" => onvif.ptz_stop(&profile).await?,
                     "home" => onvif.ptz_goto_home(&profile).await?,
@@ -295,16 +366,7 @@ impl V380App {
         self.rt.spawn(async move {
             let res: Result<()> = async {
                 let onvif = cfg.make_onvif()?;
-                let profile = if !cfg.profile_token.trim().is_empty() {
-                    cfg.profile_token.trim().to_string()
-                } else {
-                    onvif
-                        .get_profiles()
-                        .await?
-                        .into_iter()
-                        .next()
-                        .context("ProfileToken kosong")?
-                };
+                let profile = resolve_profile_token(&onvif, &cfg.profile_token).await?;
                 let tok = onvif.set_preset(&profile, &name).await?;
                 let presets = onvif.get_presets(&profile).await.unwrap_or_default();
                 let _ = tx.send(UiEvent::Log(format!(
@@ -331,16 +393,7 @@ impl V380App {
         self.rt.spawn(async move {
             let res: Result<()> = async {
                 let onvif = cfg.make_onvif()?;
-                let profile = if !cfg.profile_token.trim().is_empty() {
-                    cfg.profile_token.trim().to_string()
-                } else {
-                    onvif
-                        .get_profiles()
-                        .await?
-                        .into_iter()
-                        .next()
-                        .context("ProfileToken kosong")?
-                };
+                let profile = resolve_profile_token(&onvif, &cfg.profile_token).await?;
                 onvif.goto_preset(&profile, &preset_token).await?;
                 Ok(())
             }

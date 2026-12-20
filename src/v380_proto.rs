@@ -201,17 +201,20 @@ pub async fn discover_lan(target_ip: &str) -> Result<Vec<String>> {
     pkt_100.put_u32_le(1022);
     pkt_100.resize(256, 0);
 
+    let prefix = detect_local_prefix();
     for port in [10008u16, 10009, 37020] {
         if !target_ip.trim().is_empty() {
             let _ = socket
                 .send_to(&pkt_100, format!("{}:{}", target_ip.trim(), port))
                 .await;
         }
-        if let Ok(ip_v4) = target_ip.trim().parse::<Ipv4Addr>() {
+        let bcast = if let Ok(ip_v4) = target_ip.trim().parse::<Ipv4Addr>() {
             let o = ip_v4.octets();
-            let bcast = format!("{}.{}.{}.255:{}", o[0], o[1], o[2], port);
-            let _ = socket.send_to(&pkt_100, &bcast).await;
-        }
+            format!("{}.{}.{}.255:{}", o[0], o[1], o[2], port)
+        } else {
+            format!("{}.{}.{}.255:{}", prefix[0], prefix[1], prefix[2], port)
+        };
+        let _ = socket.send_to(&pkt_100, &bcast).await;
     }
 
     let mut results = Vec::new();
@@ -386,6 +389,7 @@ impl V380BinaryClient {
         ip: &str,
         session: &V380Session,
         substream: bool,
+        audio_enabled: bool,
     ) -> Result<()> {
         let _ = session.auth_mode;
         let mut media = Self::connect(ip, session.media_port).await?;
@@ -402,8 +406,19 @@ impl V380BinaryClient {
         media.stream.write_all(&req).await?;
         media.stream.flush().await?;
 
+        let mute_arg = if audio_enabled {
+            "--mute=no"
+        } else {
+            "--mute=yes"
+        };
         let mut player = Command::new("mpv")
-            .args(["--no-cache", "--untimed", "--profile=low-latency", "-"])
+            .args([
+                "--no-cache",
+                "--untimed",
+                "--profile=low-latency",
+                mute_arg,
+                "-",
+            ])
             .stdin(Stdio::piped())
             .spawn()
             .context("Gagal menjalankan mpv (pastikan 'mpv' sudah terpasang)")?;

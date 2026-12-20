@@ -31,19 +31,54 @@ impl Default for ImagingInfo {
     }
 }
 
+fn escape_xml(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 fn extract_xml_value<'a>(xml: &'a str, local_name: &str) -> Option<&'a str> {
-    let open_plain = format!("<{}>", local_name);
-    let open_ns = format!(":{}>", local_name);
-    let start_content = if let Some(idx) = xml.find(&open_plain) {
-        idx + open_plain.len()
-    } else if let Some(idx) = xml.find(&open_ns) {
-        idx + open_ns.len()
-    } else {
-        return None;
-    };
-    let rest = &xml[start_content..];
-    let end_idx = rest.find("</")?;
-    Some(rest[..end_idx].trim())
+    let mut search_from = 0;
+    while let Some(lt_rel) = xml[search_from..].find('<') {
+        let lt = search_from + lt_rel;
+        let after_lt = &xml[lt + 1..];
+        if after_lt.starts_with('/') || after_lt.starts_with('?') || after_lt.starts_with('!') {
+            search_from = lt + 1;
+            continue;
+        }
+        let gt_rel = after_lt.find('>')?;
+        let tag_header = &after_lt[..gt_rel];
+        let tag_name_full = tag_header.split_whitespace().next().unwrap_or("");
+        let tag_local = tag_name_full
+            .rsplit(':')
+            .next()
+            .unwrap_or(tag_name_full)
+            .trim_end_matches('/');
+        if tag_local == local_name && !tag_header.trim_end().ends_with('/') {
+            let content_start = lt + 1 + gt_rel + 1;
+            let rest = &xml[content_start..];
+            let end_idx = rest.find("</")?;
+            return Some(rest[..end_idx].trim());
+        }
+        search_from = lt + 1 + gt_rel + 1;
+    }
+    None
+}
+
+fn extract_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let needle = format!("{}={}", attr_name, quote);
+        if let Some(idx) = tag.find(&needle) {
+            let after = &tag[idx + needle.len()..];
+            if let Some(end) = after.find(quote) {
+                return Some(&after[..end]);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -90,7 +125,7 @@ impl OnvifClient {
                     </UsernameToken>
                 </Security>
             </s:Header>"#,
-            self.username, digest, nonce_b64, created
+            escape_xml(&self.username), digest, nonce_b64, created
         )
     }
 
@@ -209,7 +244,7 @@ impl OnvifClient {
                 </StreamSetup>
                 <ProfileToken>{}</ProfileToken>
             </GetStreamUri>"#,
-            profile_token
+            escape_xml(profile_token)
         );
         let xml = self.send_soap("/onvif/media_service", &body).await?;
         extract_xml_value(&xml, "Uri")
@@ -222,7 +257,7 @@ impl OnvifClient {
             r#"<GetSnapshotUri xmlns="http://www.onvif.org/ver10/media/wsdl">
                 <ProfileToken>{}</ProfileToken>
             </GetSnapshotUri>"#,
-            profile_token
+            escape_xml(profile_token)
         );
         let xml = self.send_soap("/onvif/media_service", &body).await?;
         extract_xml_value(&xml, "Uri")
@@ -252,7 +287,7 @@ impl OnvifClient {
             r#"<GetImagingSettings xmlns="http://www.onvif.org/ver20/imaging/wsdl">
                 <VideoSourceToken>{}</VideoSourceToken>
             </GetImagingSettings>"#,
-            video_source_token
+            escape_xml(video_source_token)
         );
         let xml = self.send_soap("/onvif/image_service", &body).await?;
         Ok(ImagingInfo {
@@ -284,7 +319,7 @@ impl OnvifClient {
                     <IrCutFilter xmlns="http://www.onvif.org/ver10/schema">{}</IrCutFilter>
                 </ImagingSettings>
             </SetImagingSettings>"#,
-            video_source_token, brightness, contrast, ir_mode
+            escape_xml(video_source_token), brightness, contrast, escape_xml(ir_mode)
         );
         self.send_soap("/onvif/image_service", &body).await?;
         Ok(())
@@ -298,7 +333,7 @@ impl OnvifClient {
                     <PanTilt x="{:.2}" y="{:.2}" xmlns="http://www.onvif.org/ver10/schema"/>
                 </Velocity>
             </ContinuousMove>"#,
-            profile_token, x, y
+            escape_xml(profile_token), x, y
         );
         self.send_soap("/onvif/ptz_service", &body).await?;
         Ok(())
@@ -311,7 +346,7 @@ impl OnvifClient {
                 <PanTilt>true</PanTilt>
                 <Zoom>true</Zoom>
             </Stop>"#,
-            profile_token
+            escape_xml(profile_token)
         );
         self.send_soap("/onvif/ptz_service", &body).await?;
         Ok(())
@@ -322,7 +357,7 @@ impl OnvifClient {
             r#"<GotoHomePosition xmlns="http://www.onvif.org/ver20/ptz/wsdl">
                 <ProfileToken>{}</ProfileToken>
             </GotoHomePosition>"#,
-            profile_token
+            escape_xml(profile_token)
         );
         self.send_soap("/onvif/ptz_service", &body).await?;
         Ok(())
@@ -333,20 +368,27 @@ impl OnvifClient {
             r#"<GetPresets xmlns="http://www.onvif.org/ver20/ptz/wsdl">
                 <ProfileToken>{}</ProfileToken>
             </GetPresets>"#,
-            profile_token
+            escape_xml(profile_token)
         );
         let xml = self.send_soap("/onvif/ptz_service", &body).await?;
         let mut list = Vec::new();
-        for chunk in xml.split("Preset ").skip(1) {
-            if let Some(tok_idx) = chunk.find("token=\"") {
-                let after = &chunk[tok_idx + 7..];
-                if let Some(end_q) = after.find('"') {
-                    let token = after[..end_q].to_string();
-                    let name = extract_xml_value(chunk, "Name")
+        let mut search_from = 0;
+        while let Some(rel) = xml[search_from..].find("Preset") {
+            let pos = search_from + rel;
+            let rest = &xml[pos..];
+            if let Some(gt) = rest.find('>') {
+                let tag = &rest[..gt];
+                if let Some(token) = extract_attr(tag, "token") {
+                    let after_tag = &rest[gt + 1..];
+                    let chunk_end = after_tag.find("Preset>").unwrap_or(after_tag.len());
+                    let name = extract_xml_value(&after_tag[..chunk_end], "Name")
                         .unwrap_or("(tanpa nama)")
                         .to_string();
-                    list.push((token, name));
+                    list.push((token.to_string(), name));
                 }
+                search_from = pos + gt + 1;
+            } else {
+                break;
             }
         }
         Ok(list)
@@ -358,7 +400,7 @@ impl OnvifClient {
                 <ProfileToken>{}</ProfileToken>
                 <PresetName>{}</PresetName>
             </SetPreset>"#,
-            profile_token, name
+            escape_xml(profile_token), escape_xml(name)
         );
         let xml = self.send_soap("/onvif/ptz_service", &body).await?;
         Ok(extract_xml_value(&xml, "PresetToken")
@@ -372,7 +414,7 @@ impl OnvifClient {
                 <ProfileToken>{}</ProfileToken>
                 <PresetToken>{}</PresetToken>
             </GotoPreset>"#,
-            profile_token, preset_token
+            escape_xml(profile_token), escape_xml(preset_token)
         );
         self.send_soap("/onvif/ptz_service", &body).await?;
         Ok(())

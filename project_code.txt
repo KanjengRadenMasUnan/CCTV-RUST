@@ -1,19 +1,92 @@
+=== Cargo.toml ===
+[package]
+name = "v380-ctl"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aes = "0.8"
+anyhow = "1.0"
+arboard = "3.4"
+base64 = "0.22"
+bytes = "1.7"
+chrono = "0.4"
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rqrr = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+tokio = { version = "1.40", features = ["full"] }
+
 === src/actions/camera.rs ===
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use eframe::egui;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
 use crate::app::{UiEvent, V380App};
-use crate::onvif::ImagingInfo;
+use crate::config::{mask_rtsp_url, CameraDriver};
+use crate::onvif::{DeviceInfo, ImagingInfo, OnvifClient};
 use crate::v380_proto::discover_lan;
+
+async fn resolve_profile_token(onvif: &OnvifClient, configured: &str) -> Result<String> {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        return Ok(trimmed.to_string());
+    }
+    onvif
+        .get_profiles()
+        .await?
+        .into_iter()
+        .next()
+        .context("ProfileToken kosong")
+}
 
 impl V380App {
     pub fn trigger_connect(&mut self, ctx: &egui::Context) {
         let cfg = self.config.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+
+        if cfg.driver == CameraDriver::RtspOnly {
+            let main_url = cfg.rtsp_main_url.trim().to_string();
+            if main_url.is_empty() {
+                self.push_log("URL RTSP Mainstream wajib diisi untuk driver RTSP Direct.");
+                return;
+            }
+            self.push_log(format!(
+                "Menghubungkan RTSP Direct ke {}...",
+                mask_rtsp_url(&main_url)
+            ));
+            let info = DeviceInfo {
+                manufacturer: "RTSP".to_string(),
+                model: if cfg.label.trim().is_empty() {
+                    "Generic".to_string()
+                } else {
+                    cfg.label.trim().to_string()
+                },
+                firmware: "-".to_string(),
+                serial_number: "-".to_string(),
+                hardware_id: "-".to_string(),
+            };
+            let _ = tx.send(UiEvent::Connected {
+                info,
+                profiles: Vec::new(),
+                video_source: String::new(),
+                stream_uri: main_url,
+                snapshot_uri: String::new(),
+                imaging: ImagingInfo::default(),
+                presets: Vec::new(),
+            });
+            ctx.request_repaint();
+            return;
+        }
 
         self.push_log(format!("Menghubungkan ke {}...", cfg.ip.trim()));
 
@@ -138,47 +211,87 @@ impl V380App {
                         stream_uri
                     };
 
-                    let ff_res = tokio::time::timeout(
-                        Duration::from_secs(6),
-                        tokio::task::spawn_blocking(move || {
-                            Command::new("ffmpeg")
-                                .args([
-                                    "-y",
-                                    "-loglevel",
-                                    "error",
-                                    "-rtsp_transport",
-                                    "tcp",
-                                    "-i",
-                                    &auth_rtsp,
-                                    "-frames:v",
-                                    "1",
-                                    "-f",
-                                    "image2pipe",
-                                    "-vcodec",
-                                    "mjpeg",
-                                    "-",
-                                ])
-                                .output()
-                        }),
-                    )
+                    let ff_res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                        let mut child = Command::new("ffmpeg")
+                            .args([
+                                "-y",
+                                "-loglevel",
+                                "error",
+                                "-rtsp_transport",
+                                "tcp",
+                                "-i",
+                                &auth_rtsp,
+                                "-frames:v",
+                                "1",
+                                "-f",
+                                "image2pipe",
+                                "-vcodec",
+                                "mjpeg",
+                                "-",
+                            ])
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped())
+                            .spawn()
+                            .context("Gagal menjalankan ffmpeg")?;
+
+                        let mut stdout = child
+                            .stdout
+                            .take()
+                            .context("Gagal membuka stdout ffmpeg")?;
+                        let mut stderr = child
+                            .stderr
+                            .take()
+                            .context("Gagal membuka stderr ffmpeg")?;
+
+                        let out_handle = std::thread::spawn(move || {
+                            let mut data = Vec::new();
+                            let _ = stdout.read_to_end(&mut data);
+                            data
+                        });
+                        let err_handle = std::thread::spawn(move || {
+                            let mut data = Vec::new();
+                            let _ = stderr.read_to_end(&mut data);
+                            data
+                        });
+
+                        let deadline = Instant::now() + Duration::from_secs(6);
+                        let status = loop {
+                            if let Some(st) =
+                                child.try_wait().context("Gagal memeriksa status ffmpeg")?
+                            {
+                                break st;
+                            }
+                            if Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                let _ = out_handle.join();
+                                let _ = err_handle.join();
+                                bail!("RTSP snapshot timeout");
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        };
+
+                        let out_bytes = out_handle.join().unwrap_or_default();
+                        let err_bytes = err_handle.join().unwrap_or_default();
+
+                        if status.success() && !out_bytes.is_empty() {
+                            Ok(out_bytes)
+                        } else {
+                            let err_txt = String::from_utf8_lossy(&err_bytes);
+                            bail!("RTSP fallback: {}", err_txt.trim())
+                        }
+                    })
                     .await;
 
                     match ff_res {
-                        Ok(Ok(Ok(out))) if out.status.success() && !out.stdout.is_empty() => {
-                            fetched_bytes = Some(out.stdout);
-                        }
-                        Ok(Ok(Ok(out))) => {
-                            let err_txt = String::from_utf8_lossy(&out.stderr);
-                            last_err = format!("{} | RTSP fallback: {}", last_err, err_txt.trim());
-                        }
-                        Ok(Ok(Err(e))) => {
-                            last_err = format!("{} | ffmpeg error: {}", last_err, e);
+                        Ok(Ok(bytes)) => {
+                            fetched_bytes = Some(bytes);
                         }
                         Ok(Err(e)) => {
-                            last_err = format!("{} | task error: {}", last_err, e);
+                            last_err = format!("{} | {}", last_err, e);
                         }
-                        Err(_) => {
-                            last_err = format!("{} | RTSP snapshot timeout", last_err);
+                        Err(e) => {
+                            last_err = format!("{} | task error: {}", last_err, e);
                         }
                     }
                 }
@@ -214,16 +327,7 @@ impl V380App {
         self.rt.spawn(async move {
             let res: Result<()> = async {
                 let onvif = cfg.make_onvif()?;
-                let profile = if !cfg.profile_token.trim().is_empty() {
-                    cfg.profile_token.trim().to_string()
-                } else {
-                    onvif
-                        .get_profiles()
-                        .await?
-                        .into_iter()
-                        .next()
-                        .context("ProfileToken kosong")?
-                };
+                let profile = resolve_profile_token(&onvif, &cfg.profile_token).await?;
                 onvif.ptz_continuous_move(&profile, x, y).await?;
                 sleep(Duration::from_millis(step_ms)).await;
                 onvif.ptz_stop(&profile).await?;
@@ -251,16 +355,7 @@ impl V380App {
         self.rt.spawn(async move {
             let res: Result<()> = async {
                 let onvif = cfg.make_onvif()?;
-                let profile = if !cfg.profile_token.trim().is_empty() {
-                    cfg.profile_token.trim().to_string()
-                } else {
-                    onvif
-                        .get_profiles()
-                        .await?
-                        .into_iter()
-                        .next()
-                        .context("ProfileToken kosong")?
-                };
+                let profile = resolve_profile_token(&onvif, &cfg.profile_token).await?;
                 match action {
                     "stop" => onvif.ptz_stop(&profile).await?,
                     "home" => onvif.ptz_goto_home(&profile).await?,
@@ -296,16 +391,7 @@ impl V380App {
         self.rt.spawn(async move {
             let res: Result<()> = async {
                 let onvif = cfg.make_onvif()?;
-                let profile = if !cfg.profile_token.trim().is_empty() {
-                    cfg.profile_token.trim().to_string()
-                } else {
-                    onvif
-                        .get_profiles()
-                        .await?
-                        .into_iter()
-                        .next()
-                        .context("ProfileToken kosong")?
-                };
+                let profile = resolve_profile_token(&onvif, &cfg.profile_token).await?;
                 let tok = onvif.set_preset(&profile, &name).await?;
                 let presets = onvif.get_presets(&profile).await.unwrap_or_default();
                 let _ = tx.send(UiEvent::Log(format!(
@@ -332,16 +418,7 @@ impl V380App {
         self.rt.spawn(async move {
             let res: Result<()> = async {
                 let onvif = cfg.make_onvif()?;
-                let profile = if !cfg.profile_token.trim().is_empty() {
-                    cfg.profile_token.trim().to_string()
-                } else {
-                    onvif
-                        .get_profiles()
-                        .await?
-                        .into_iter()
-                        .next()
-                        .context("ProfileToken kosong")?
-                };
+                let profile = resolve_profile_token(&onvif, &cfg.profile_token).await?;
                 onvif.goto_preset(&profile, &preset_token).await?;
                 Ok(())
             }
@@ -532,16 +609,18 @@ impl V380App {
 use anyhow::{bail, Result};
 use eframe::egui;
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::app::{UiEvent, V380App};
+use crate::media::player::build_command;
 use crate::v380_proto::V380BinaryClient;
 
 impl V380App {
     pub fn trigger_stream_mpv(&mut self, ctx: &egui::Context, substream: bool) {
         let cfg = self.config.clone();
+        let audio_enabled = self.audio_enabled;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         self.push_log(format!(
@@ -569,7 +648,8 @@ impl V380App {
                         code
                     ),
                 };
-                V380BinaryClient::stream_video_to_mpv(ip, &session, substream).await
+                V380BinaryClient::stream_video_to_mpv(ip, &session, substream, audio_enabled)
+                    .await
             }
             .await;
 
@@ -585,19 +665,31 @@ impl V380App {
             self.push_log("Stream URI ONVIF belum tersedia. Klik 'Hubungkan' terlebih dahulu.");
             return;
         }
-        let user = self.config.username.trim();
-        let pass = &self.config.password;
-        let auth_uri = if let Some(rest) = self.stream_uri.strip_prefix("rtsp://") {
-            format!("rtsp://{}:{}@{}", user, pass, rest)
+        let auth_uri = self.build_auth_rtsp_uri();
+        let mute_arg = if self.audio_enabled {
+            "--mute=no"
         } else {
-            self.stream_uri.clone()
+            "--mute=yes"
         };
 
-        match Command::new("mpv")
-            .args(["--no-cache", "--profile=low-latency", &auth_uri])
-            .spawn()
+        let mut cmd = build_command("mpv", None);
+        cmd.args([
+            "--no-cache",
+            "--untimed",
+            "--profile=low-latency",
+        ]);
+        if let Some(t) = self.config.rtsp_transport.mpv_arg() {
+            cmd.arg(t);
+        }
+        cmd.args([
+            "--demuxer-lavf-o=fflags=+nobuffer+discardcorrupt",
+            mute_arg,
+            &auth_uri,
+        ]);
+
+        match cmd.spawn()
         {
-            Ok(_) => self.push_log(format!("Menjalankan mpv untuk {}", self.stream_uri)),
+            Ok(_) => self.push_log("Menjalankan mpv latensi rendah (RTSP TCP)..."),
             Err(e) => self.push_log(format!("Gagal menjalankan mpv: {}", e)),
         }
     }
@@ -606,7 +698,7 @@ impl V380App {
         let user = self.config.username.trim();
         let pass = &self.config.password;
         if let Some(rest) = self.stream_uri.strip_prefix("rtsp://") {
-            if rest.contains('@') {
+            if rest.contains('@') || user.is_empty() {
                 self.stream_uri.clone()
             } else {
                 format!("rtsp://{}:{}@{}", user, pass, rest)
@@ -616,9 +708,153 @@ impl V380App {
         }
     }
 
+     pub fn set_video_fullscreen(&mut self, fullscreen: bool) {
+        self.video_fullscreen = fullscreen;
+    }
+
+    pub fn stop_live_audio(&mut self) {
+        self.audio_session_id = self.audio_session_id.wrapping_add(1);
+        if let Some(flag) = self.audio_stop_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(child_handle) = self.audio_child.take() {
+            if let Ok(mut guard) = child_handle.lock() {
+                if let Some(child) = guard.as_mut() {
+                    let _ = child.kill();
+                }
+            }
+        }
+    }
+
+    pub fn start_live_audio(&mut self, ctx: &egui::Context) {
+        self.stop_live_audio();
+        if !self.live_streaming || !self.audio_enabled || self.stream_uri.is_empty() {
+            return;
+        }
+
+        let session_id = self.audio_session_id;
+        let auth_rtsp = self.build_auth_rtsp_uri();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let child_handle: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+
+        self.audio_stop_flag = Some(stop_flag.clone());
+        self.audio_child = Some(child_handle.clone());
+
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let mut child = match build_command("mpv", None)
+                .args([
+                    "--no-video",
+                    "--no-terminal",
+                    "--no-cache",
+                    "--untimed",
+                    "--profile=low-latency",
+                    "--rtsp-transport=tcp",
+                    "--demuxer-lavf-o=fflags=+nobuffer+discardcorrupt",
+                    "--mute=no",
+                    &auth_rtsp,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(UiEvent::AudioStopped {
+                        session_id,
+                        message: format!("Gagal menjalankan audio mpv: {}", e),
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            let err_handle = child.stderr.take().map(|mut err_pipe| {
+                std::thread::spawn(move || {
+                    let mut err_msg = String::new();
+                    let _ = err_pipe.read_to_string(&mut err_msg);
+                    err_msg
+                })
+            });
+
+            if let Ok(mut guard) = child_handle.lock() {
+                *guard = Some(child);
+            }
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                let exited = if let Ok(mut guard) = child_handle.lock() {
+                    if let Some(c) = guard.as_mut() {
+                        !matches!(c.try_wait(), Ok(None))
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
+                if exited {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+
+            if let Ok(mut guard) = child_handle.lock() {
+                if let Some(mut c) = guard.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+
+            let err_msg = err_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+
+            if !stop_flag.load(Ordering::Relaxed) {
+                let message = if err_msg.trim().is_empty() {
+                    "Audio berhenti atau kamera tidak mengirim stream suara.".to_string()
+                } else {
+                    format!("Audio berhenti: {}", err_msg.trim())
+                };
+                let _ = tx.send(UiEvent::AudioStopped {
+                    session_id,
+                    message,
+                });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn toggle_audio(&mut self, ctx: &egui::Context) {
+        self.audio_enabled = !self.audio_enabled;
+        if self.audio_enabled {
+            if self.live_streaming {
+                self.start_live_audio(ctx);
+                self.push_log("Suara live diaktifkan.");
+            } else {
+                self.push_log("Suara diaktifkan (akan aktif saat live video/mpv dijalankan).");
+            }
+        } else {
+            self.stop_live_audio();
+            self.push_log("Suara dinonaktifkan (mute).");
+        }
+    }
+
     pub fn stop_live_preview(&mut self) {
+        self.stop_live_audio();
+        self.live_session_id = self.live_session_id.wrapping_add(1);
         if let Some(flag) = self.live_stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(child_handle) = self.live_child.take() {
+            if let Ok(mut guard) = child_handle.lock() {
+                if let Some(child) = guard.as_mut() {
+                    let _ = child.kill();
+                }
+            }
+        }
+        if let Ok(mut slot) = self.live_frame_slot.lock() {
+            *slot = None;
         }
         self.live_streaming = false;
     }
@@ -632,53 +868,64 @@ impl V380App {
             return;
         }
 
+        let session_id = self.live_session_id;
         let auth_rtsp = self.build_auth_rtsp_uri();
+        let transport_arg = self.config.rtsp_transport.ffmpeg_arg().map(|s| s.to_string());
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let child_handle: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let frame_slot = self.live_frame_slot.clone();
+
         self.live_stop_flag = Some(stop_flag.clone());
+        self.live_child = Some(child_handle.clone());
         self.live_streaming = true;
+        self.sidebar_auto_collapsed = false;
         self.push_log("Memulai live video preview latensi rendah...");
 
+        let audio_ctx = ctx.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
 
         std::thread::spawn(move || {
-            let mut child = match Command::new("ffmpeg")
-                .args([
-                    "-loglevel",
-                    "error",
-                    "-fflags",
-                    "nobuffer",
-                    "-flags",
-                    "low_delay",
-                    "-avioflags",
-                    "direct",
-                    "-rtsp_transport",
-                    "tcp",
-                    "-analyzeduration",
-                    "100000",
-                    "-probesize",
-                    "100000",
-                    "-i",
-                    &auth_rtsp,
-                    "-an",
-                    "-vf",
-                    "scale=854:480:force_original_aspect_ratio=decrease,pad=854:480:(ow-iw)/2:(oh-ih)/2",
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "rgb24",
-                    "-",
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
+            let mut cmd = build_command("ffmpeg", None);
+            cmd.args([
+                "-loglevel",
+                "error",
+                "-fflags",
+                "nobuffer",
+                "-flags",
+                "low_delay",
+                "-avioflags",
+                "direct",
+            ]);
+            if let Some(t) = &transport_arg {
+                cmd.args(["-rtsp_transport", t]);
+            }
+            cmd.args([
+                "-analyzeduration",
+                "100000",
+                "-probesize",
+                "100000",
+                "-i",
+                &auth_rtsp,
+                "-an",
+                "-vf",
+                "scale=1280:720",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            let mut child = match cmd.spawn()
             {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = tx.send(UiEvent::LiveStreamStopped(format!(
-                        "Gagal menjalankan ffmpeg: {}",
-                        e
-                    )));
+                    let _ = tx.send(UiEvent::LiveStreamStopped {
+                        session_id,
+                        message: format!("Gagal menjalankan ffmpeg: {}", e),
+                    });
                     ctx.request_repaint();
                     return;
                 }
@@ -686,15 +933,42 @@ impl V380App {
 
             let Some(mut stdout) = child.stdout.take() else {
                 let _ = child.kill();
-                let _ = tx.send(UiEvent::LiveStreamStopped(
-                    "Gagal membaca output video ffmpeg".to_string(),
-                ));
+                let _ = child.wait();
+                let _ = tx.send(UiEvent::LiveStreamStopped {
+                    session_id,
+                    message: "Gagal membaca output video ffmpeg".to_string(),
+                });
                 ctx.request_repaint();
                 return;
             };
 
-            const W: usize = 854;
-            const H: usize = 480;
+            let err_handle = child.stderr.take().map(|mut err_pipe| {
+                std::thread::spawn(move || {
+                    let mut err_msg = String::new();
+                    let _ = err_pipe.read_to_string(&mut err_msg);
+                    err_msg
+                })
+            });
+
+            if let Ok(mut guard) = child_handle.lock() {
+                *guard = Some(child);
+            }
+
+            if stop_flag.load(Ordering::Relaxed) {
+                if let Ok(mut guard) = child_handle.lock() {
+                    if let Some(mut c) = guard.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+                if let Some(h) = err_handle {
+                    let _ = h.join();
+                }
+                return;
+            }
+
+            const W: usize = 1280;
+            const H: usize = 720;
             const FRAME_BYTES: usize = W * H * 3;
             let mut buf = vec![0u8; FRAME_BYTES];
 
@@ -703,29 +977,42 @@ impl V380App {
                     break;
                 }
                 let img = egui::ColorImage::from_rgb([W, H], &buf);
-                if tx.send(UiEvent::SnapshotFrame(img)).is_err() {
-                    break;
+                if !stop_flag.load(Ordering::Relaxed) {
+                    if let Ok(mut slot) = frame_slot.lock() {
+                        *slot = Some(img);
+                    }
+                    ctx.request_repaint();
                 }
-                ctx.request_repaint();
             }
 
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Ok(mut guard) = child_handle.lock() {
+                if let Some(mut c) = guard.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+
+            let err_msg = err_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
 
             if !stop_flag.load(Ordering::Relaxed) {
-                let mut err_msg = String::new();
-                if let Some(mut err_pipe) = child.stderr.take() {
-                    let _ = err_pipe.read_to_string(&mut err_msg);
-                }
-                let msg = if err_msg.trim().is_empty() {
+                let message = if err_msg.trim().is_empty() {
                     "Live video berhenti.".to_string()
                 } else {
                     format!("Live video berhenti: {}", err_msg.trim())
                 };
-                let _ = tx.send(UiEvent::LiveStreamStopped(msg));
+                let _ = tx.send(UiEvent::LiveStreamStopped {
+                    session_id,
+                    message,
+                });
                 ctx.request_repaint();
             }
         });
+
+        if self.audio_enabled {
+            self.start_live_audio(&audio_ctx);
+        }
     }
 
 }
@@ -877,6 +1164,87 @@ impl V380App {
     }
 }
 
+=== src/app/camera_slot.rs ===
+use eframe::egui;
+use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::config::CameraConfig;
+use crate::onvif::{DeviceInfo, ImagingInfo};
+
+pub struct CameraSlot {
+    pub id: String,
+    pub config: CameraConfig,
+    pub connected: bool,
+    pub device_info: DeviceInfo,
+    pub profiles: Vec<String>,
+    pub stream_uri: String,
+    pub snapshot_uri: String,
+    pub imaging: ImagingInfo,
+    pub presets: Vec<(String, String)>,
+    pub live_streaming: bool,
+    pub live_stop_flag: Option<Arc<AtomicBool>>,
+    pub live_child: Option<Arc<Mutex<Option<Child>>>>,
+    pub live_frame_slot: Arc<Mutex<Option<egui::ColorImage>>>,
+    pub live_session_id: u64,
+}
+
+impl CameraSlot {
+    pub fn from_config(config: CameraConfig) -> Self {
+        let id = config.id.clone();
+        Self {
+            id,
+            config,
+            connected: false,
+            device_info: DeviceInfo::default(),
+            profiles: Vec::new(),
+            stream_uri: String::new(),
+            snapshot_uri: String::new(),
+            imaging: ImagingInfo::default(),
+            presets: Vec::new(),
+            live_streaming: false,
+            live_stop_flag: None,
+            live_child: None,
+            live_frame_slot: Arc::new(Mutex::new(None)),
+            live_session_id: 0,
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        if !self.config.label.trim().is_empty() {
+            self.config.label.trim().to_string()
+        } else if !self.config.ip.trim().is_empty() {
+            self.config.ip.trim().to_string()
+        } else {
+            self.id.clone()
+        }
+    }
+
+    pub fn stop_live(&mut self) {
+        self.live_session_id = self.live_session_id.wrapping_add(1);
+        if let Some(flag) = self.live_stop_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(child_handle) = self.live_child.take() {
+            if let Ok(mut guard) = child_handle.lock() {
+                if let Some(child) = guard.as_mut() {
+                    let _ = child.kill();
+                }
+            }
+        }
+        if let Ok(mut slot) = self.live_frame_slot.lock() {
+            *slot = None;
+        }
+        self.live_streaming = false;
+    }
+}
+
+impl Drop for CameraSlot {
+    fn drop(&mut self) {
+        self.stop_live();
+    }
+}
 
 === src/app/events.rs ===
 use eframe::egui;
@@ -903,23 +1271,33 @@ pub enum UiEvent {
     PresetsUpdated(Vec<(String, String)>),
     SnapshotFrame(egui::ColorImage),
     SnapshotFailed(String),
-    LiveStreamStopped(String),
+    LiveStreamStopped {
+        session_id: u64,
+        message: String,
+    },
+    AudioStopped {
+        session_id: u64,
+        message: String,
+    },
 }
 
 === src/app/mod.rs ===
+pub mod camera_slot;
 pub mod events;
 
+pub use camera_slot::CameraSlot;
 pub use events::UiEvent;
 
 use chrono::Local;
 use eframe::egui;
+use std::process::Child;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
-use crate::config::{CameraConfig, CONFIG_PATH};
+use crate::config::{config_file_path, AppConfig, CameraConfig, CameraDriver, RtspTransport};
 use crate::onvif::{DeviceInfo, ImagingInfo};
 
 pub struct V380App {
@@ -928,6 +1306,8 @@ pub struct V380App {
     pub rx: Receiver<UiEvent>,
 
     pub config: CameraConfig,
+    pub cameras: Vec<CameraSlot>,
+    pub selected_cam: usize,
     pub show_password: bool,
     pub connected: bool,
 
@@ -945,6 +1325,16 @@ pub struct V380App {
     pub snapshot_tex: Option<egui::TextureHandle>,
     pub live_streaming: bool,
     pub live_stop_flag: Option<Arc<AtomicBool>>,
+    pub live_child: Option<Arc<Mutex<Option<Child>>>>,
+    pub live_frame_slot: Arc<Mutex<Option<egui::ColorImage>>>,
+    pub live_session_id: u64,
+    pub audio_enabled: bool,
+    pub audio_stop_flag: Option<Arc<AtomicBool>>,
+    pub audio_child: Option<Arc<Mutex<Option<Child>>>>,
+    pub audio_session_id: u64,
+    pub video_fullscreen: bool,
+    pub show_sidebar: bool,
+    pub sidebar_auto_collapsed: bool,
     pub auto_snapshot: bool,
     pub snapshot_interval_ms: u64,
     pub last_snapshot_req: Instant,
@@ -960,13 +1350,27 @@ impl V380App {
     pub fn new(_cc: &eframe::CreationContext<'_>, rt: Arc<Runtime>) -> Self {
         let (tx, rx) = channel();
 
-        let config = CameraConfig::load();
+        let app_cfg = AppConfig::load();
+        let config = app_cfg.primary_camera();
+        let cameras: Vec<CameraSlot> = app_cfg
+            .cameras
+            .iter()
+            .cloned()
+            .map(CameraSlot::from_config)
+            .collect();
+        let selected_cam = app_cfg
+            .active_camera_id
+            .as_ref()
+            .and_then(|id| cameras.iter().position(|c| c.id == *id))
+            .unwrap_or(0);
 
         let mut app = Self {
             rt,
             tx,
             rx,
             config,
+            cameras,
+            selected_cam,
             show_password: false,
             connected: false,
             device_info: DeviceInfo::default(),
@@ -981,6 +1385,16 @@ impl V380App {
             snapshot_tex: None,
             live_streaming: false,
             live_stop_flag: None,
+            live_child: None,
+            live_frame_slot: Arc::new(Mutex::new(None)),
+            live_session_id: 0,
+            audio_enabled: false,
+            audio_stop_flag: None,
+            audio_child: None,
+            audio_session_id: 0,
+            video_fullscreen: false,
+            show_sidebar: true,
+            sidebar_auto_collapsed: false,
             auto_snapshot: false,
             snapshot_interval_ms: 1000,
             last_snapshot_req: Instant::now() - Duration::from_secs(10),
@@ -1004,10 +1418,89 @@ impl V380App {
         }
     }
 
+    pub fn persist_all_cameras(&mut self) -> anyhow::Result<()> {
+        if let Some(slot) = self.cameras.get_mut(self.selected_cam) {
+            slot.config = self.config.clone();
+        }
+        let cfg = AppConfig {
+            active_camera_id: self
+                .cameras
+                .get(self.selected_cam)
+                .map(|c| c.id.clone()),
+            cameras: self.cameras.iter().map(|c| c.config.clone()).collect(),
+            ffmpeg_path: None,
+            mpv_path: None,
+        };
+        cfg.save()
+    }
+
+    pub fn select_camera_slot(&mut self, idx: usize) {
+        if idx >= self.cameras.len() || idx == self.selected_cam {
+            return;
+        }
+        if let Some(prev) = self.cameras.get_mut(self.selected_cam) {
+            prev.config = self.config.clone();
+            prev.connected = self.connected;
+            prev.stream_uri = self.stream_uri.clone();
+            prev.snapshot_uri = self.snapshot_uri.clone();
+        }
+        self.stop_live_preview();
+        self.selected_cam = idx;
+        if let Some(next) = self.cameras.get(idx) {
+            self.config = next.config.clone();
+            self.connected = next.connected;
+            self.device_info = next.device_info.clone();
+            self.profiles = next.profiles.clone();
+            self.stream_uri = next.stream_uri.clone();
+            self.snapshot_uri = next.snapshot_uri.clone();
+            self.imaging = next.imaging.clone();
+            self.presets = next.presets.clone();
+        }
+        self.snapshot_tex = None;
+        let _ = self.persist_all_cameras();
+    }
+
+    pub fn add_camera_slot(&mut self) {
+        let next_num = self.cameras.len() + 1;
+        let mut cfg = CameraConfig::default();
+        cfg.id = format!("cam-{}", next_num);
+        cfg.label = format!("Kamera {}", next_num);
+        cfg.driver = CameraDriver::RtspOnly;
+        self.cameras.push(CameraSlot::from_config(cfg));
+        let new_idx = self.cameras.len() - 1;
+        self.select_camera_slot(new_idx);
+        self.push_log(format!("Kamera baru ditambahkan ({}).", new_idx + 1));
+    }
+
+    pub fn remove_selected_camera_slot(&mut self) {
+        if self.cameras.len() <= 1 {
+            return;
+        }
+        self.stop_live_preview();
+        self.cameras.remove(self.selected_cam);
+        let new_idx = self.selected_cam.min(self.cameras.len() - 1);
+        self.selected_cam = new_idx;
+        if let Some(next) = self.cameras.get(new_idx) {
+            self.config = next.config.clone();
+            self.connected = next.connected;
+            self.device_info = next.device_info.clone();
+            self.profiles = next.profiles.clone();
+            self.stream_uri = next.stream_uri.clone();
+            self.snapshot_uri = next.snapshot_uri.clone();
+            self.imaging = next.imaging.clone();
+            self.presets = next.presets.clone();
+        }
+        self.snapshot_tex = None;
+        let _ = self.persist_all_cameras();
+    }
+
 }
 
 impl eframe::App for V380App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.video_fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.set_video_fullscreen(false);
+        }
 
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
             self.trigger_qr_clipboard(ctx);
@@ -1105,11 +1598,50 @@ impl eframe::App for V380App {
                     self.auto_snapshot = false;
                     self.push_log(format!("Snapshot berhenti: {}", err));
                 }
-                UiEvent::LiveStreamStopped(err) => {
-                    self.live_streaming = false;
-                    self.live_stop_flag = None;
-                    self.push_log(err);
+                UiEvent::LiveStreamStopped {
+                    session_id,
+                    message,
+                } => {
+                    if session_id == self.live_session_id {
+                        self.live_streaming = false;
+                        self.live_stop_flag = None;
+                        self.live_child = None;
+                        self.stop_live_audio();
+                        self.push_log(message);
+                    }
                 }
+                UiEvent::AudioStopped {
+                    session_id,
+                    message,
+                } => {
+                    if session_id == self.audio_session_id {
+                        self.audio_stop_flag = None;
+                        self.audio_child = None;
+                        self.audio_enabled = false;
+                        self.push_log(message);
+                    }
+                }
+            }
+        }
+
+        let next_live_frame = self
+            .live_frame_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(img) = next_live_frame {
+            if self.live_streaming && !self.sidebar_auto_collapsed {
+                self.show_sidebar = false;
+                self.sidebar_auto_collapsed = true;
+            }
+            if let Some(tex) = &mut self.snapshot_tex {
+                tex.set(img, egui::TextureOptions::LINEAR);
+            } else {
+                self.snapshot_tex = Some(ctx.load_texture(
+                    "snapshot_preview",
+                    img,
+                    egui::TextureOptions::LINEAR,
+                ));
             }
         }
 
@@ -1124,6 +1656,59 @@ impl eframe::App for V380App {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
 
+        if self.video_fullscreen {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(egui::Color32::BLACK))
+                .show(ctx, |ui| {
+                    let screen_size = ui.available_size();
+                    if let Some(tex) = &self.snapshot_tex {
+                        let resp = ui.add(
+                            egui::Image::new((tex.id(), screen_size))
+                                .sense(egui::Sense::click()),
+                        );
+                        if resp.double_clicked() {
+                            self.set_video_fullscreen(false);
+                        }
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.colored_label(
+                                egui::Color32::WHITE,
+                                "Menunggu stream video...",
+                            );
+                        });
+                    }
+
+                    egui::Area::new(egui::Id::new("fullscreen_video_overlay"))
+                        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
+                        .show(ctx, |ui| {
+                            egui::Frame::popup(ui.style())
+                                .fill(egui::Color32::from_rgba_unmultiplied(15, 15, 15, 200))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if self.live_streaming {
+                                            if ui.button("Hentikan Video").clicked() {
+                                                self.stop_live_preview();
+                                            }
+                                        } else if ui.button("Mulai Video").clicked() {
+                                            self.start_live_preview(ctx);
+                                        }
+                                        let audio_label = if self.audio_enabled {
+                                            "Suara: ON"
+                                        } else {
+                                            "Suara: OFF"
+                                        };
+                                        if ui.button(audio_label).clicked() {
+                                            self.toggle_audio(ctx);
+                                        }
+                                        if ui.button("Keluar Fullscreen (ESC)").clicked() {
+                                            self.set_video_fullscreen(false);
+                                        }
+                                    });
+                                });
+                        });
+                });
+            return;
+        }
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(4.0);
@@ -1137,12 +1722,24 @@ impl eframe::App for V380App {
                     ("BELUM TERHUBUNG", egui::Color32::from_rgb(160, 160, 160))
                 };
                 ui.colored_label(status_color, format!("● {}", status_text));
+                ui.separator();
+                let sidebar_label = if self.show_sidebar {
+                    "Tutup Input"
+                } else {
+                    "Buka Input"
+                };
+                if ui.button(sidebar_label).clicked() {
+                    self.show_sidebar = !self.show_sidebar;
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Simpan Konfigurasi").clicked() {
                         match self.config.save() {
                             Ok(()) => {
-                                self.push_log(format!("Konfigurasi disimpan ke {}", CONFIG_PATH))
+                                self.push_log(format!(
+                                    "Konfigurasi disimpan ke {}",
+                                    config_file_path().display()
+                                ))
                             }
                             Err(e) => self.push_log(format!("Gagal menyimpan konfigurasi: {}", e)),
                         }
@@ -1183,68 +1780,158 @@ impl eframe::App for V380App {
             });
 
 
-        egui::SidePanel::left("left_sidebar")
-            .resizable(true)
-            .default_width(360.0)
-            .min_width(320.0)
-            .show(ctx, |ui| {
+        if self.show_sidebar {
+            egui::SidePanel::left("left_sidebar")
+                .resizable(true)
+                .default_width(360.0)
+                .min_width(320.0)
+                .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.add_space(4.0);
-                    ui.heading("Koneksi Cepat via QR Code");
-                    ui.label("Scan QR stiker CCTV atau QR Share dari aplikasi V380:");
-                    ui.add_space(4.0);
-
+                    ui.heading("Daftar Kamera");
+                    let mut switch_to: Option<usize> = None;
+                    let cam_count = self.cameras.len();
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Pilih Gambar QR").clicked() {
-                            self.trigger_qr_file(ctx);
-                        }
-                        if ui.button("Paste QR (Ctrl+V)").clicked() {
-                            self.trigger_qr_clipboard(ctx);
-                        }
-                        if ui.button("Scan Webcam").clicked() {
-                            self.trigger_qr_webcam(ctx);
+                        for (i, slot) in self.cameras.iter().enumerate() {
+                            let label = if i == self.selected_cam {
+                                format!("● {}", slot.display_name())
+                            } else {
+                                slot.display_name()
+                            };
+                            if ui
+                                .selectable_label(i == self.selected_cam, label)
+                                .clicked()
+                            {
+                                switch_to = Some(i);
+                            }
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Device Webcam:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.config.webcam_device)
-                                .hint_text("/dev/video0")
-                                .desired_width(140.0),
-                        );
+                        if ui.small_button("+ Tambah Kamera").clicked() {
+                            self.add_camera_slot();
+                        }
+                        if cam_count > 1 && ui.small_button("Hapus Aktif").clicked() {
+                            self.remove_selected_camera_slot();
+                        }
                     });
-
+                    if let Some(idx) = switch_to {
+                        self.select_camera_slot(idx);
+                    }
                     ui.separator();
-                    ui.heading("1. Input Koneksi & Kredensial");
+
+                    ui.heading("1. Driver & Input Koneksi");
                     ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("Driver:");
+                        for drv in [
+                            CameraDriver::RtspOnly,
+                            CameraDriver::Onvif,
+                            CameraDriver::V380Legacy,
+                        ] {
+                            ui.selectable_value(&mut self.config.driver, drv, drv.label());
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    if self.config.driver == CameraDriver::V380Legacy {
+                        ui.heading("Koneksi Cepat via QR Code (V380)");
+                        ui.label("Scan QR stiker CCTV atau QR Share dari aplikasi V380:");
+                        ui.add_space(4.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Pilih Gambar QR").clicked() {
+                                self.trigger_qr_file(ctx);
+                            }
+                            if ui.button("Paste QR (Ctrl+V)").clicked() {
+                                self.trigger_qr_clipboard(ctx);
+                            }
+                            if ui.button("Scan Webcam").clicked() {
+                                self.trigger_qr_webcam(ctx);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Device Webcam:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.config.webcam_device)
+                                    .hint_text("/dev/video0")
+                                    .desired_width(140.0),
+                            );
+                        });
+                        ui.separator();
+                    }
 
                     egui::Grid::new("conn_grid")
                         .num_columns(2)
                         .spacing([8.0, 6.0])
                         .show(ui, |ui| {
-                            ui.label("IP Kamera:");
+                            ui.label("Label Kamera:");
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.config.ip)
-                                    .hint_text("Auto dari QR / 192.168.1.101")
+                                egui::TextEdit::singleline(&mut self.config.label)
+                                    .hint_text("Contoh: Kamera Depan")
                                     .desired_width(195.0),
                             );
                             ui.end_row();
 
-                            ui.label("Port ONVIF:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.onvif_port)
-                                    .hint_text("8899")
-                                    .desired_width(195.0),
-                            );
-                            ui.end_row();
+                            if self.config.driver == CameraDriver::RtspOnly {
+                                ui.label("URL RTSP Main:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.rtsp_main_url)
+                                        .hint_text("rtsp://ip:554/stream1")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
 
-                            ui.label("Port Biner V380:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.binary_port)
-                                    .hint_text("8800")
-                                    .desired_width(195.0),
-                            );
-                            ui.end_row();
+                                ui.label("URL RTSP Sub:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.rtsp_sub_url)
+                                        .hint_text("Opsional")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("Transport RTSP:");
+                                ui.horizontal(|ui| {
+                                    for tr in [
+                                        RtspTransport::Tcp,
+                                        RtspTransport::Udp,
+                                        RtspTransport::Auto,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.config.rtsp_transport,
+                                            tr,
+                                            tr.label(),
+                                        );
+                                    }
+                                });
+                                ui.end_row();
+                            } else {
+                                ui.label("IP Kamera:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.ip)
+                                        .hint_text("Auto / 192.168.1.101")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("Port ONVIF:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.onvif_port)
+                                        .hint_text("8899")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
+                            }
+
+                            if self.config.driver == CameraDriver::V380Legacy {
+                                ui.label("Port Biner V380:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.binary_port)
+                                        .hint_text("8800")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
+                            }
 
                             ui.label("Username:");
                             ui.add(
@@ -1271,29 +1958,33 @@ impl eframe::App for V380App {
                             });
                             ui.end_row();
 
-                            ui.label("Device ID (8-9 digit):");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.device_id)
-                                    .hint_text("Terisi otomatis dari QR")
-                                    .desired_width(195.0),
-                            );
-                            ui.end_row();
+                            if self.config.driver == CameraDriver::V380Legacy {
+                                ui.label("Device ID (8-9 digit):");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.device_id)
+                                        .hint_text("Terisi otomatis dari QR")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
+                            }
 
-                            ui.label("Profile Token:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.profile_token)
-                                    .hint_text("Auto (mis. PROFILE_000)")
-                                    .desired_width(195.0),
-                            );
-                            ui.end_row();
+                            if self.config.driver != CameraDriver::RtspOnly {
+                                ui.label("Profile Token:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.profile_token)
+                                        .hint_text("Auto (mis. PROFILE_000)")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
 
-                            ui.label("Video Source Token:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.video_source_token)
-                                    .hint_text("Auto (mis. V_SRC_000)")
-                                    .desired_width(195.0),
-                            );
-                            ui.end_row();
+                                ui.label("Video Source Token:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.video_source_token)
+                                        .hint_text("Auto (mis. V_SRC_000)")
+                                        .desired_width(195.0),
+                                );
+                                ui.end_row();
+                            }
                         });
 
                     if !self.profiles.is_empty() {
@@ -1336,77 +2027,84 @@ impl eframe::App for V380App {
                             ui.end_row();
                         });
 
-                    ui.separator();
-                    ui.heading("3. Penyimpanan MicroSD (Port Biner)");
-                    ui.horizontal(|ui| {
-                        if ui.button("Cek Status MicroSD").clicked() {
-                            self.trigger_storage_action(ctx, false);
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.confirm_format_sd,
-                        "Konfirmasi hapus seluruh rekaman di MicroSD",
-                    );
-                    ui.add_enabled_ui(self.confirm_format_sd, |ui| {
-                        let btn = egui::Button::new(
-                            egui::RichText::new("Format / Reset MicroSD")
-                                .color(egui::Color32::WHITE),
-                        )
-                        .fill(egui::Color32::from_rgb(180, 40, 40));
-                        if ui.add(btn).clicked() {
-                            self.confirm_format_sd = false;
-                            self.trigger_storage_action(ctx, true);
-                        }
-                    });
-
-                    ui.separator();
-                    ui.heading("4. Sistem & Paket Hex Kustom");
-                    ui.horizontal(|ui| {
-                        if ui.button("Reboot Kamera").clicked() {
-                            self.trigger_system_onvif(ctx, "reboot");
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.confirm_factory_reset,
-                        "Konfirmasi Factory Reset perangkat",
-                    );
-                    ui.add_enabled_ui(self.confirm_factory_reset, |ui| {
+                    if self.config.driver == CameraDriver::V380Legacy {
+                        ui.separator();
+                        ui.heading("3. Penyimpanan MicroSD (Port Biner)");
                         ui.horizontal(|ui| {
-                            if ui.button("Soft Reset (Jaga Wi-Fi)").clicked() {
-                                self.confirm_factory_reset = false;
-                                self.trigger_system_onvif(ctx, "soft-reset");
-                            }
-                            if ui.button("Hard Reset (Pabrik)").clicked() {
-                                self.confirm_factory_reset = false;
-                                self.trigger_system_onvif(ctx, "hard-reset");
+                            if ui.button("Cek Status MicroSD").clicked() {
+                                self.trigger_storage_action(ctx, false);
                             }
                         });
-                    });
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.confirm_format_sd,
+                            "Konfirmasi hapus seluruh rekaman di MicroSD",
+                        );
+                        ui.add_enabled_ui(self.confirm_format_sd, |ui| {
+                            let btn = egui::Button::new(
+                                egui::RichText::new("Format / Reset MicroSD")
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_rgb(180, 40, 40));
+                            if ui.add(btn).clicked() {
+                                self.confirm_format_sd = false;
+                                self.trigger_storage_action(ctx, true);
+                            }
+                        });
+                    }
 
-                    ui.add_space(6.0);
-                    ui.label("Kirim Paket Biner Mentah (Port 8800):");
-                    ui.horizontal(|ui| {
-                        ui.label("CMD Hex:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.config.custom_cmd_hex)
-                                .hint_text("012D")
-                                .desired_width(65.0),
+                    if self.config.driver != CameraDriver::RtspOnly {
+                        ui.separator();
+                        ui.heading("4. Sistem");
+                        ui.horizontal(|ui| {
+                            if ui.button("Reboot Kamera").clicked() {
+                                self.trigger_system_onvif(ctx, "reboot");
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.confirm_factory_reset,
+                            "Konfirmasi Factory Reset perangkat",
                         );
-                        ui.label("Payload:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.config.custom_payload_hex)
-                                .hint_text("00000000...")
-                                .desired_width(120.0),
-                        );
-                    });
-                    if ui.button("Kirim Perintah Biner").clicked() {
-                        self.trigger_custom_binary(ctx);
+                        ui.add_enabled_ui(self.confirm_factory_reset, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("Soft Reset (Jaga Wi-Fi)").clicked() {
+                                    self.confirm_factory_reset = false;
+                                    self.trigger_system_onvif(ctx, "soft-reset");
+                                }
+                                if ui.button("Hard Reset (Pabrik)").clicked() {
+                                    self.confirm_factory_reset = false;
+                                    self.trigger_system_onvif(ctx, "hard-reset");
+                                }
+                            });
+                        });
+                    }
+
+                    if self.config.driver == CameraDriver::V380Legacy {
+                        ui.add_space(6.0);
+                        ui.label("Kirim Paket Biner Mentah (Port 8800):");
+                        ui.horizontal(|ui| {
+                            ui.label("CMD Hex:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.config.custom_cmd_hex)
+                                    .hint_text("012D")
+                                    .desired_width(65.0),
+                            );
+                            ui.label("Payload:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.config.custom_payload_hex)
+                                    .hint_text("00000000...")
+                                    .desired_width(120.0),
+                            );
+                        });
+                        if ui.button("Kirim Perintah Biner").clicked() {
+                            self.trigger_custom_binary(ctx);
+                        }
                     }
                     ui.add_space(8.0);
                 });
             });
+        }
 
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -1446,28 +2144,51 @@ impl eframe::App for V380App {
                         self.stop_live_preview();
                         self.trigger_snapshot(ctx);
                     }
+                    ui.separator();
+                    let (audio_text, audio_color) = if self.audio_enabled {
+                        ("Suara: ON", egui::Color32::from_rgb(35, 134, 54))
+                    } else {
+                        ("Suara: OFF", egui::Color32::from_rgb(95, 95, 95))
+                    };
+                    let audio_btn = egui::Button::new(
+                        egui::RichText::new(audio_text).color(egui::Color32::WHITE),
+                    )
+                    .fill(audio_color);
+                    if ui.add(audio_btn).clicked() {
+                        self.toggle_audio(ctx);
+                    }
+                    let fs_btn = egui::Button::new(
+                        egui::RichText::new("Fullscreen Video").color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgb(31, 111, 235));
+                    if ui.add(fs_btn).clicked() {
+                        self.set_video_fullscreen(true);
+                    }
                 });
 
                 ui.add_space(6.0);
-                egui::Frame::dark_canvas(ui.style()).show(ui, |ui| {
-                    let preview_height = 290.0;
-                    let avail_width = ui.available_width();
-                    ui.set_min_size(egui::vec2(avail_width, preview_height));
+                egui::Frame::dark_canvas(ui.style())
+                    .inner_margin(egui::Margin::same(0.0))
+                    .show(ui, |ui| {
+                        let avail_width = ui.available_width();
+                        let preview_height = (avail_width * 9.0 / 16.0).clamp(320.0, 560.0);
+                        let box_size = egui::vec2(avail_width, preview_height);
+                        ui.set_min_size(box_size);
 
-                    if let Some(tex) = &self.snapshot_tex {
-                        let tex_size = tex.size_vec2();
-                        let scale = (avail_width / tex_size.x)
-                            .min(preview_height / tex_size.y)
-                            .min(1.0);
-                        ui.centered_and_justified(|ui| {
-                            ui.image((tex.id(), tex_size * scale));
-                        });
-                    } else {
-                        ui.centered_and_justified(|ui| {
-                            ui.label("Belum ada frame preview. Scan QR atau hubungkan kamera.");
-                        });
-                    }
-                });
+                        if let Some(tex) = &self.snapshot_tex {
+                            let resp = ui.add(
+                                egui::Image::new((tex.id(), box_size))
+                                    .sense(egui::Sense::click()),
+                            );
+                            if resp.double_clicked() {
+                                self.set_video_fullscreen(true);
+                            }
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label("Belum ada frame preview. Scan QR atau hubungkan kamera.");
+                            });
+                        }
+                    });
 
                 ui.add_space(10.0);
                 ui.separator();
@@ -1589,18 +2310,74 @@ impl Drop for V380App {
     }
 }
 
-
 === src/config/mod.rs ===
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::PathBuf;
 
 use crate::onvif::OnvifClient;
 
-pub const CONFIG_PATH: &str = "v380_config.json";
+pub const LEGACY_CONFIG_PATH: &str = "v380_config.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CameraDriver {
+    RtspOnly,
+    #[default]
+    Onvif,
+    V380Legacy,
+}
+
+impl CameraDriver {
+    pub fn label(&self) -> &'static str {
+        match self {
+            CameraDriver::RtspOnly => "RTSP Direct",
+            CameraDriver::Onvif => "ONVIF Generic",
+            CameraDriver::V380Legacy => "V380 Legacy",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RtspTransport {
+    #[default]
+    Tcp,
+    Udp,
+    Auto,
+}
+
+impl RtspTransport {
+    pub fn label(&self) -> &'static str {
+        match self {
+            RtspTransport::Tcp => "TCP",
+            RtspTransport::Udp => "UDP",
+            RtspTransport::Auto => "Auto",
+        }
+    }
+
+    pub fn ffmpeg_arg(&self) -> Option<&'static str> {
+        match self {
+            RtspTransport::Tcp => Some("tcp"),
+            RtspTransport::Udp => Some("udp"),
+            RtspTransport::Auto => None,
+        }
+    }
+
+    pub fn mpv_arg(&self) -> Option<&'static str> {
+        match self {
+            RtspTransport::Tcp => Some("--rtsp-transport=tcp"),
+            RtspTransport::Udp => Some("--rtsp-transport=udp"),
+            RtspTransport::Auto => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct CameraConfig {
+    pub id: String,
+    pub label: String,
+    pub driver: CameraDriver,
     pub ip: String,
     pub onvif_port: String,
     pub binary_port: String,
@@ -1610,22 +2387,157 @@ pub struct CameraConfig {
     pub webcam_device: String,
     pub profile_token: String,
     pub video_source_token: String,
+    pub rtsp_main_url: String,
+    pub rtsp_sub_url: String,
+    pub rtsp_transport: RtspTransport,
     pub custom_cmd_hex: String,
     pub custom_payload_hex: String,
 }
 
-impl CameraConfig {
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AppConfig {
+    pub cameras: Vec<CameraConfig>,
+    pub active_camera_id: Option<String>,
+    pub ffmpeg_path: Option<String>,
+    pub mpv_path: Option<String>,
+}
+
+pub fn config_file_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let trimmed = appdata.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("v380-ctl").join("config.json");
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("v380-ctl").join("config.json");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join(".config")
+                    .join("v380-ctl")
+                    .join("config.json");
+            }
+        }
+    }
+    PathBuf::from(LEGACY_CONFIG_PATH)
+}
+
+pub fn mask_rtsp_url(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("rtsp://") {
+        if let Some(at_idx) = rest.rfind('@') {
+            return format!("rtsp://***:***@{}", &rest[at_idx + 1..]);
+        }
+    }
+    url.to_string()
+}
+
+fn ensure_camera_defaults(cam: &mut CameraConfig) {
+    if cam.id.trim().is_empty() {
+        cam.id = "cam-1".to_string();
+    }
+    if cam.label.trim().is_empty() {
+        cam.label = if !cam.ip.trim().is_empty() {
+            cam.ip.trim().to_string()
+        } else {
+            "Kamera 1".to_string()
+        };
+    }
+}
+
+impl AppConfig {
     pub fn load() -> Self {
-        fs::read_to_string(CONFIG_PATH)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let path = config_file_path();
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&content) {
+                for cam in &mut cfg.cameras {
+                    ensure_camera_defaults(cam);
+                }
+                if cfg.cameras.is_empty() {
+                    let mut def = CameraConfig::default();
+                    ensure_camera_defaults(&mut def);
+                    cfg.active_camera_id = Some(def.id.clone());
+                    cfg.cameras.push(def);
+                }
+                return cfg;
+            }
+        }
+
+        if let Ok(legacy_content) = fs::read_to_string(LEGACY_CONFIG_PATH) {
+            if let Ok(mut cam) = serde_json::from_str::<CameraConfig>(&legacy_content) {
+                if !cam.device_id.trim().is_empty() || !cam.binary_port.trim().is_empty() {
+                    cam.driver = CameraDriver::V380Legacy;
+                }
+                ensure_camera_defaults(&mut cam);
+                let cfg = AppConfig {
+                    active_camera_id: Some(cam.id.clone()),
+                    cameras: vec![cam],
+                    ffmpeg_path: None,
+                    mpv_path: None,
+                };
+                let _ = cfg.save();
+                return cfg;
+            }
+        }
+
+        let mut def = CameraConfig::default();
+        ensure_camera_defaults(&mut def);
+        AppConfig {
+            active_camera_id: Some(def.id.clone()),
+            cameras: vec![def],
+            ffmpeg_path: None,
+            mpv_path: None,
+        }
     }
 
     pub fn save(&self) -> Result<()> {
+        let path = config_file_path();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(CONFIG_PATH, json)?;
+        fs::write(path, json)?;
         Ok(())
+    }
+
+    pub fn primary_camera(&self) -> CameraConfig {
+        if let Some(id) = &self.active_camera_id {
+            if let Some(cam) = self.cameras.iter().find(|c| c.id == *id) {
+                return cam.clone();
+            }
+        }
+        self.cameras.first().cloned().unwrap_or_default()
+    }
+
+    pub fn set_primary_camera(&mut self, cam: CameraConfig) {
+        let id = cam.id.clone();
+        if let Some(existing) = self.cameras.iter_mut().find(|c| c.id == id) {
+            *existing = cam;
+        } else {
+            self.cameras.push(cam);
+        }
+        self.active_camera_id = Some(id);
+    }
+}
+
+impl CameraConfig {
+    pub fn save(&self) -> Result<()> {
+        let mut app_cfg = AppConfig::load();
+        app_cfg.set_primary_camera(self.clone());
+        app_cfg.save()
     }
 
     pub fn parsed_onvif_port(&self) -> Result<u16> {
@@ -1676,6 +2588,7 @@ impl CameraConfig {
 mod actions;
 mod app;
 mod config;
+mod media;
 mod onvif;
 mod qr_scanner;
 mod utils;
@@ -1709,6 +2622,47 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+=== src/media/mod.rs ===
+pub mod player;
+
+=== src/media/player.rs ===
+use std::path::PathBuf;
+use std::process::Command;
+
+pub fn resolve_binary(name: &str, custom_path: Option<&str>) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            #[cfg(windows)]
+            let sidecar = dir.join(format!("{}.exe", name));
+            #[cfg(not(windows))]
+            let sidecar = dir.join(name);
+            if sidecar.is_file() {
+                return sidecar;
+            }
+        }
+    }
+
+    if let Some(custom) = custom_path {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    PathBuf::from(name)
+}
+
+pub fn build_command(name: &str, custom_path: Option<&str>) -> Command {
+    let bin = resolve_binary(name, custom_path);
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
 
 === src/onvif.rs ===
 use anyhow::{bail, Context, Result};
@@ -1744,19 +2698,54 @@ impl Default for ImagingInfo {
     }
 }
 
+fn escape_xml(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 fn extract_xml_value<'a>(xml: &'a str, local_name: &str) -> Option<&'a str> {
-    let open_plain = format!("<{}>", local_name);
-    let open_ns = format!(":{}>", local_name);
-    let start_content = if let Some(idx) = xml.find(&open_plain) {
-        idx + open_plain.len()
-    } else if let Some(idx) = xml.find(&open_ns) {
-        idx + open_ns.len()
-    } else {
-        return None;
-    };
-    let rest = &xml[start_content..];
-    let end_idx = rest.find("</")?;
-    Some(rest[..end_idx].trim())
+    let mut search_from = 0;
+    while let Some(lt_rel) = xml[search_from..].find('<') {
+        let lt = search_from + lt_rel;
+        let after_lt = &xml[lt + 1..];
+        if after_lt.starts_with('/') || after_lt.starts_with('?') || after_lt.starts_with('!') {
+            search_from = lt + 1;
+            continue;
+        }
+        let gt_rel = after_lt.find('>')?;
+        let tag_header = &after_lt[..gt_rel];
+        let tag_name_full = tag_header.split_whitespace().next().unwrap_or("");
+        let tag_local = tag_name_full
+            .rsplit(':')
+            .next()
+            .unwrap_or(tag_name_full)
+            .trim_end_matches('/');
+        if tag_local == local_name && !tag_header.trim_end().ends_with('/') {
+            let content_start = lt + 1 + gt_rel + 1;
+            let rest = &xml[content_start..];
+            let end_idx = rest.find("</")?;
+            return Some(rest[..end_idx].trim());
+        }
+        search_from = lt + 1 + gt_rel + 1;
+    }
+    None
+}
+
+fn extract_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let needle = format!("{}={}", attr_name, quote);
+        if let Some(idx) = tag.find(&needle) {
+            let after = &tag[idx + needle.len()..];
+            if let Some(end) = after.find(quote) {
+                return Some(&after[..end]);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -1803,7 +2792,7 @@ impl OnvifClient {
                     </UsernameToken>
                 </Security>
             </s:Header>"#,
-            self.username, digest, nonce_b64, created
+            escape_xml(&self.username), digest, nonce_b64, created
         )
     }
 
@@ -1922,7 +2911,7 @@ impl OnvifClient {
                 </StreamSetup>
                 <ProfileToken>{}</ProfileToken>
             </GetStreamUri>"#,
-            profile_token
+            escape_xml(profile_token)
         );
         let xml = self.send_soap("/onvif/media_service", &body).await?;
         extract_xml_value(&xml, "Uri")
@@ -1935,7 +2924,7 @@ impl OnvifClient {
             r#"<GetSnapshotUri xmlns="http://www.onvif.org/ver10/media/wsdl">
                 <ProfileToken>{}</ProfileToken>
             </GetSnapshotUri>"#,
-            profile_token
+            escape_xml(profile_token)
         );
         let xml = self.send_soap("/onvif/media_service", &body).await?;
         extract_xml_value(&xml, "Uri")
@@ -1965,7 +2954,7 @@ impl OnvifClient {
             r#"<GetImagingSettings xmlns="http://www.onvif.org/ver20/imaging/wsdl">
                 <VideoSourceToken>{}</VideoSourceToken>
             </GetImagingSettings>"#,
-            video_source_token
+            escape_xml(video_source_token)
         );
         let xml = self.send_soap("/onvif/image_service", &body).await?;
         Ok(ImagingInfo {
@@ -1997,7 +2986,7 @@ impl OnvifClient {
                     <IrCutFilter xmlns="http://www.onvif.org/ver10/schema">{}</IrCutFilter>
                 </ImagingSettings>
             </SetImagingSettings>"#,
-            video_source_token, brightness, contrast, ir_mode
+            escape_xml(video_source_token), brightness, contrast, escape_xml(ir_mode)
         );
         self.send_soap("/onvif/image_service", &body).await?;
         Ok(())
@@ -2011,7 +3000,7 @@ impl OnvifClient {
                     <PanTilt x="{:.2}" y="{:.2}" xmlns="http://www.onvif.org/ver10/schema"/>
                 </Velocity>
             </ContinuousMove>"#,
-            profile_token, x, y
+            escape_xml(profile_token), x, y
         );
         self.send_soap("/onvif/ptz_service", &body).await?;
         Ok(())
@@ -2024,7 +3013,7 @@ impl OnvifClient {
                 <PanTilt>true</PanTilt>
                 <Zoom>true</Zoom>
             </Stop>"#,
-            profile_token
+            escape_xml(profile_token)
         );
         self.send_soap("/onvif/ptz_service", &body).await?;
         Ok(())
@@ -2035,7 +3024,7 @@ impl OnvifClient {
             r#"<GotoHomePosition xmlns="http://www.onvif.org/ver20/ptz/wsdl">
                 <ProfileToken>{}</ProfileToken>
             </GotoHomePosition>"#,
-            profile_token
+            escape_xml(profile_token)
         );
         self.send_soap("/onvif/ptz_service", &body).await?;
         Ok(())
@@ -2046,20 +3035,27 @@ impl OnvifClient {
             r#"<GetPresets xmlns="http://www.onvif.org/ver20/ptz/wsdl">
                 <ProfileToken>{}</ProfileToken>
             </GetPresets>"#,
-            profile_token
+            escape_xml(profile_token)
         );
         let xml = self.send_soap("/onvif/ptz_service", &body).await?;
         let mut list = Vec::new();
-        for chunk in xml.split("Preset ").skip(1) {
-            if let Some(tok_idx) = chunk.find("token=\"") {
-                let after = &chunk[tok_idx + 7..];
-                if let Some(end_q) = after.find('"') {
-                    let token = after[..end_q].to_string();
-                    let name = extract_xml_value(chunk, "Name")
+        let mut search_from = 0;
+        while let Some(rel) = xml[search_from..].find("Preset") {
+            let pos = search_from + rel;
+            let rest = &xml[pos..];
+            if let Some(gt) = rest.find('>') {
+                let tag = &rest[..gt];
+                if let Some(token) = extract_attr(tag, "token") {
+                    let after_tag = &rest[gt + 1..];
+                    let chunk_end = after_tag.find("Preset>").unwrap_or(after_tag.len());
+                    let name = extract_xml_value(&after_tag[..chunk_end], "Name")
                         .unwrap_or("(tanpa nama)")
                         .to_string();
-                    list.push((token, name));
+                    list.push((token.to_string(), name));
                 }
+                search_from = pos + gt + 1;
+            } else {
+                break;
             }
         }
         Ok(list)
@@ -2071,7 +3067,7 @@ impl OnvifClient {
                 <ProfileToken>{}</ProfileToken>
                 <PresetName>{}</PresetName>
             </SetPreset>"#,
-            profile_token, name
+            escape_xml(profile_token), escape_xml(name)
         );
         let xml = self.send_soap("/onvif/ptz_service", &body).await?;
         Ok(extract_xml_value(&xml, "PresetToken")
@@ -2085,7 +3081,7 @@ impl OnvifClient {
                 <ProfileToken>{}</ProfileToken>
                 <PresetToken>{}</PresetToken>
             </GotoPreset>"#,
-            profile_token, preset_token
+            escape_xml(profile_token), escape_xml(preset_token)
         );
         self.send_soap("/onvif/ptz_service", &body).await?;
         Ok(())
@@ -2578,17 +3574,20 @@ pub async fn discover_lan(target_ip: &str) -> Result<Vec<String>> {
     pkt_100.put_u32_le(1022);
     pkt_100.resize(256, 0);
 
+    let prefix = detect_local_prefix();
     for port in [10008u16, 10009, 37020] {
         if !target_ip.trim().is_empty() {
             let _ = socket
                 .send_to(&pkt_100, format!("{}:{}", target_ip.trim(), port))
                 .await;
         }
-        if let Ok(ip_v4) = target_ip.trim().parse::<Ipv4Addr>() {
+        let bcast = if let Ok(ip_v4) = target_ip.trim().parse::<Ipv4Addr>() {
             let o = ip_v4.octets();
-            let bcast = format!("{}.{}.{}.255:{}", o[0], o[1], o[2], port);
-            let _ = socket.send_to(&pkt_100, &bcast).await;
-        }
+            format!("{}.{}.{}.255:{}", o[0], o[1], o[2], port)
+        } else {
+            format!("{}.{}.{}.255:{}", prefix[0], prefix[1], prefix[2], port)
+        };
+        let _ = socket.send_to(&pkt_100, &bcast).await;
     }
 
     let mut results = Vec::new();
@@ -2763,6 +3762,7 @@ impl V380BinaryClient {
         ip: &str,
         session: &V380Session,
         substream: bool,
+        audio_enabled: bool,
     ) -> Result<()> {
         let _ = session.auth_mode;
         let mut media = Self::connect(ip, session.media_port).await?;
@@ -2779,8 +3779,19 @@ impl V380BinaryClient {
         media.stream.write_all(&req).await?;
         media.stream.flush().await?;
 
+        let mute_arg = if audio_enabled {
+            "--mute=no"
+        } else {
+            "--mute=yes"
+        };
         let mut player = Command::new("mpv")
-            .args(["--no-cache", "--untimed", "--profile=low-latency", "-"])
+            .args([
+                "--no-cache",
+                "--untimed",
+                "--profile=low-latency",
+                mute_arg,
+                "-",
+            ])
             .stdin(Stdio::piped())
             .spawn()
             .context("Gagal menjalankan mpv (pastikan 'mpv' sudah terpasang)")?;
