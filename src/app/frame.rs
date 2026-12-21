@@ -1,6 +1,7 @@
 use eframe::egui;
 use std::time::Duration;
 
+use crate::config::CameraDriver;
 use super::V380App;
 
 impl eframe::App for V380App {
@@ -9,7 +10,10 @@ impl eframe::App for V380App {
             self.set_video_fullscreen(false);
         }
 
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
+        if self.config.driver == CameraDriver::V380Legacy
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V))
+        {
             self.trigger_qr_clipboard(ctx);
         }
 

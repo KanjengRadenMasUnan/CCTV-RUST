@@ -16,8 +16,13 @@ pub fn spawn_connect(rt: &Runtime, cfg: CameraConfig, tx: Sender<UiEvent>, ctx: 
                 onvif.sync_time_offset().await;
                 let mut resolved_endpoint: Option<(String, String, String)> = None;
 
-                let info = match onvif.get_device_info().await {
-                    Ok(i) => i,
+                let mut skipped_device_info_err: Option<String> = None;
+                let (info, profiles) = match onvif.get_device_info().await {
+                    Ok(i) => {
+                        onvif.resolve_services().await;
+                        let p = onvif.get_profiles().await?;
+                        (i, p)
+                    }
                     Err(first_err) => {
                         let mut recovered: Option<(
                             OnvifClient,
@@ -95,15 +100,30 @@ pub fn spawn_connect(rt: &Runtime, cfg: CameraConfig, tx: Sender<UiEvent>, ctx: 
                         if let Some((new_client, new_info, ep)) = recovered {
                             onvif = new_client;
                             resolved_endpoint = Some(ep);
-                            new_info
+                            onvif.resolve_services().await;
+                            let p = onvif.get_profiles().await?;
+                            (new_info, p)
+                        } else if first_err.to_string().contains("ONVIF Error (") {
+                            onvif.resolve_services().await;
+                            match onvif.get_profiles().await {
+                                Ok(p) => {
+                                    skipped_device_info_err = Some(first_err.to_string());
+                                    let fallback_info = DeviceInfo {
+                                        manufacturer: "-".to_string(),
+                                        model: "-".to_string(),
+                                        firmware: "-".to_string(),
+                                        serial_number: "-".to_string(),
+                                        hardware_id: "-".to_string(),
+                                    };
+                                    (fallback_info, p)
+                                }
+                                Err(_) => return Err(first_err),
+                            }
                         } else {
                             return Err(first_err);
                         }
                     }
                 };
-
-                onvif.resolve_services().await;
-                let profiles = onvif.get_profiles().await?;
 
                 let active_profile = if !cfg.profile_token.trim().is_empty()
                     && profiles.contains(&cfg.profile_token.trim().to_string())
@@ -157,6 +177,13 @@ pub fn spawn_connect(rt: &Runtime, cfg: CameraConfig, tx: Sender<UiEvent>, ctx: 
                 } else {
                     Vec::new()
                 };
+
+                if let Some(err_txt) = skipped_device_info_err {
+                    let _ = tx.send(UiEvent::Log(format!(
+                        "GetDeviceInformation dilewati, lanjut via GetProfiles: {}",
+                        err_txt
+                    )));
+                }
 
                 let _ = tx.send(UiEvent::Connected {
                     info,

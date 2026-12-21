@@ -58,6 +58,9 @@ impl V380App {
             self.presets = next.presets.clone();
         }
         self.snapshot_tex = None;
+        self.auto_snapshot = false;
+        self.confirm_format_sd = false;
+        self.confirm_factory_reset = false;
         let _ = self.persist_all_cameras();
     }
 
@@ -160,6 +163,9 @@ impl V380App {
             self.presets = next.presets.clone();
         }
         self.snapshot_tex = None;
+        self.auto_snapshot = false;
+        self.confirm_format_sd = false;
+        self.confirm_factory_reset = false;
         let _ = self.persist_all_cameras();
     }
 }

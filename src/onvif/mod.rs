@@ -11,9 +11,11 @@ use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::{Duration, Utc};
 use rand::RngCore;
-use reqwest::Client;
+use reqwest::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use reqwest::{Client, StatusCode};
 use sha1::{Digest, Sha1};
 
+use digest::build_digest_header;
 use xml::escape_xml;
 
 
@@ -135,17 +137,78 @@ impl OnvifClient {
             .http
             .post(url)
             .header("Content-Type", "application/soap+xml; charset=utf-8")
-            .body(envelope)
+            .body(envelope.clone())
             .send()
             .await
             .context("Gagal mengirim request ONVIF")?;
 
         let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            bail!("ONVIF Error ({}): {}", status, text);
+        if status.is_success() {
+            return Ok(resp.text().await?);
         }
-        Ok(text)
+
+        if with_auth && status == StatusCode::UNAUTHORIZED {
+            let final_url = resp.url().clone();
+            let req_uri = match final_url.query() {
+                Some(q) => format!("{}?{}", final_url.path(), q),
+                None => final_url.path().to_string(),
+            };
+            let digest_challenge = resp
+                .headers()
+                .get_all(WWW_AUTHENTICATE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .find(|s| {
+                    let t = s.trim_start();
+                    t.len() >= 7 && t[..7].eq_ignore_ascii_case("digest ")
+                })
+                .map(|s| s.to_string());
+
+            if let Some(challenge) = digest_challenge {
+                if let Some(auth_val) = build_digest_header(
+                    &challenge,
+                    "POST",
+                    &req_uri,
+                    &self.username,
+                    &self.password,
+                ) {
+                    let digest_resp = self
+                        .http
+                        .post(final_url.clone())
+                        .header("Content-Type", "application/soap+xml; charset=utf-8")
+                        .header(AUTHORIZATION, auth_val)
+                        .body(envelope.clone())
+                        .send()
+                        .await
+                        .context("Gagal mengirim request ONVIF Digest")?;
+                    let d_status = digest_resp.status();
+                    let d_text = digest_resp.text().await?;
+                    if d_status.is_success() {
+                        return Ok(d_text);
+                    }
+                    bail!("ONVIF Error ({}): {}", d_status, d_text);
+                }
+            }
+
+            let basic_resp = self
+                .http
+                .post(final_url)
+                .header("Content-Type", "application/soap+xml; charset=utf-8")
+                .basic_auth(&self.username, Some(&self.password))
+                .body(envelope)
+                .send()
+                .await
+                .context("Gagal mengirim request ONVIF Basic")?;
+            let b_status = basic_resp.status();
+            let b_text = basic_resp.text().await?;
+            if b_status.is_success() {
+                return Ok(b_text);
+            }
+            bail!("ONVIF Error ({}): {}", b_status, b_text);
+        }
+
+        let text = resp.text().await?;
+        bail!("ONVIF Error ({}): {}", status, text)
     }
 
     async fn send_soap(&self, url: &str, body_xml: &str) -> Result<String> {

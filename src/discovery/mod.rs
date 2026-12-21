@@ -4,7 +4,7 @@ mod ws_probe;
 
 pub use probe::detect_local_prefix;
 pub use types::DiscoveredCamera;
-use probe::{merge_source, probe_tcp_port};
+use probe::{merge_source, probe_onvif_endpoint, probe_tcp_port};
 use ws_probe::send_and_collect_udp;
 
 use anyhow::Result;
@@ -53,6 +53,29 @@ pub async fn discover_lan(target_ip: &str) -> Result<Vec<DiscoveredCamera>> {
                 entry.rtsp_port = p554;
             }
             merge_source(&mut entry.source, "TCP");
+        }
+    }
+
+    let pending_ips: Vec<String> = found
+        .values()
+        .filter(|cam| cam.onvif_port.is_none())
+        .map(|cam| cam.ip.clone())
+        .collect();
+    let mut onvif_set = JoinSet::new();
+    for ip in pending_ips {
+        onvif_set.spawn(async move {
+            probe_onvif_endpoint(&ip, &[80, 8000, 8080, 2020, 8899])
+                .await
+                .map(|(port, path)| (ip, port, path))
+        });
+    }
+    while let Some(res) = onvif_set.join_next().await {
+        if let Ok(Some((ip, port, path))) = res {
+            if let Some(entry) = found.get_mut(&ip) {
+                entry.onvif_port = Some(port);
+                entry.onvif_path = path;
+                merge_source(&mut entry.source, "ONVIF-Probe");
+            }
         }
     }
 

@@ -10,8 +10,7 @@ use std::path::PathBuf;
 
 use crate::onvif::OnvifClient;
 
-pub const LEGACY_CONFIG_PATH: &str = "v380_config.json";
-
+pub const CONFIG_FALLBACK_PATH: &str = "cctv_config.json";
 
 pub fn config_file_path() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -19,7 +18,7 @@ pub fn config_file_path() -> PathBuf {
         if let Ok(appdata) = std::env::var("APPDATA") {
             let trimmed = appdata.trim();
             if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("v380-ctl").join("config.json");
+                return PathBuf::from(trimmed).join("cctv-ctl").join("config.json");
             }
         }
     }
@@ -28,7 +27,7 @@ pub fn config_file_path() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             let trimmed = xdg.trim();
             if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("v380-ctl").join("config.json");
+                return PathBuf::from(trimmed).join("cctv-ctl").join("config.json");
             }
         }
         if let Ok(home) = std::env::var("HOME") {
@@ -36,25 +35,17 @@ pub fn config_file_path() -> PathBuf {
             if !trimmed.is_empty() {
                 return PathBuf::from(trimmed)
                     .join(".config")
-                    .join("v380-ctl")
+                    .join("cctv-ctl")
                     .join("config.json");
             }
         }
     }
-    PathBuf::from(LEGACY_CONFIG_PATH)
+    PathBuf::from(CONFIG_FALLBACK_PATH)
 }
-
 
 fn ensure_camera_defaults(cam: &mut CameraConfig) {
     if cam.id.trim().is_empty() {
         cam.id = "cam-1".to_string();
-    }
-    if cam.label.trim().is_empty() {
-        cam.label = if !cam.ip.trim().is_empty() {
-            cam.ip.trim().to_string()
-        } else {
-            "Kamera 1".to_string()
-        };
     }
 }
 
@@ -72,23 +63,6 @@ impl AppConfig {
                     cfg.active_camera_id = Some(def.id.clone());
                     cfg.cameras.push(def);
                 }
-                return cfg;
-            }
-        }
-
-        if let Ok(legacy_content) = fs::read_to_string(LEGACY_CONFIG_PATH) {
-            if let Ok(mut cam) = serde_json::from_str::<CameraConfig>(&legacy_content) {
-                if !cam.device_id.trim().is_empty() || !cam.binary_port.trim().is_empty() {
-                    cam.driver = CameraDriver::V380Legacy;
-                }
-                ensure_camera_defaults(&mut cam);
-                let cfg = AppConfig {
-                    active_camera_id: Some(cam.id.clone()),
-                    cameras: vec![cam],
-                    ffmpeg_path: None,
-                    mpv_path: None,
-                };
-                let _ = cfg.save();
                 return cfg;
             }
         }

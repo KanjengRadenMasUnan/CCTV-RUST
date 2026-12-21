@@ -1,5 +1,6 @@
 use eframe::egui;
 
+use crate::config::CameraDriver;
 use super::{UiEvent, V380App};
 
 impl V380App {
@@ -77,7 +78,9 @@ impl V380App {
                     if info.serial_number != "-" && !info.serial_number.trim().is_empty() {
                         self.config.serial_number = info.serial_number.trim().to_string();
                     }
-                    if self.config.device_id.trim().is_empty() {
+                    if self.config.driver == CameraDriver::V380Legacy
+                        && self.config.device_id.trim().is_empty()
+                    {
                         let digits: String = info
                             .serial_number
                             .chars()

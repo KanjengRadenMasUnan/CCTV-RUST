@@ -117,3 +117,42 @@ pub async fn probe_tcp_port(ip: &str, port: u16, ms: u64) -> Option<u16> {
         .map(|_| port)
 }
 
+pub async fn probe_onvif_endpoint(ip: &str, ports: &[u16]) -> Option<(u16, String)> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1200))
+        .build()
+        .ok()?;
+    let body = r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetSystemDateAndTime xmlns="http://www.onvif.org/ver10/device/wsdl"/></s:Body></s:Envelope>"#;
+    for &port in ports {
+        if probe_tcp_port(ip, port, 350).await.is_none() {
+            continue;
+        }
+        let path = "/onvif/device_service";
+        let url = format!("http://{}:{}{}", ip, port, path);
+        if let Ok(resp) = client
+            .post(&url)
+            .header("Content-Type", "application/soap+xml; charset=utf-8")
+            .body(body)
+            .send()
+            .await
+        {
+            let status = resp.status().as_u16();
+            let ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_lowercase();
+            let text = resp.text().await.unwrap_or_default();
+            let is_onvif = text.contains("GetSystemDateAndTimeResponse")
+                || text.contains("UTCDateTime")
+                || text.contains("onvif.org")
+                || (matches!(status, 400 | 401) && (ct.contains("soap") || ct.contains("xml")));
+            if is_onvif {
+                return Some((port, path.to_string()));
+            }
+        }
+    }
+    None
+}
+
